@@ -1,4 +1,4 @@
-//! Interfaz de FemHeaven: cuadrícula de miniaturas + visor integrado.
+//! Interfaz de FemHeaven: cuadrícula, visor, favoritas y perfil.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -6,18 +6,37 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+use anyhow::{Context, Result};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Key, Pos2, Rect, Response, RichText, Sense, Stroke,
     StrokeKind, Vec2,
 };
 
-use crate::booru::{Post, Rating, Source};
+use crate::booru::{Post, Rating, Sort, Source};
+use crate::data::{self, Favorita, Store};
 use crate::jobs::{self, Msg, SearchJob, ViewJob};
 
 const ACCENT: Color32 = Color32::from_rgb(255, 105, 180);
 const CELL: f32 = 190.0;
 const GAP: f32 = 8.0;
-const MAX_THUMBS: usize = 240;
+const MAX_THUMBS: usize = 320;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Galeria,
+    Favoritas,
+    Perfil,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Galeria => "Galería",
+            Tab::Favoritas => "Favoritas",
+            Tab::Perfil => "Perfil",
+        }
+    }
+}
 
 struct Tex {
     handle: egui::TextureHandle,
@@ -27,19 +46,26 @@ struct Tex {
 
 pub struct FemApp {
     ctx: egui::Context,
+    agent: Arc<ureq::Agent>,
     live_gen: Arc<AtomicU64>,
+    tx: Sender<Msg>,
     tx_search: Sender<SearchJob>,
     tx_view: Sender<ViewJob>,
     rx: Receiver<Msg>,
+    store: Store,
 
+    tab: Tab,
     gen_id: u64,
+    thumb_gen: u64,
     tags: String,
-    source: Source,
-    rating: Rating,
     page: usize,
     posts: Vec<Post>,
     busy: bool,
     thumbs: HashMap<u64, Tex>,
+    fav_posts: Vec<Post>,
+
+    focus: usize,
+    focus_scroll: bool,
 
     view_idx: Option<usize>,
     zoom: f32,
@@ -49,11 +75,42 @@ pub struct FemApp {
     full_loading: bool,
     full_bytes: Option<Vec<u8>>,
 
+    avatar: Option<Tex>,
     status: String,
 }
 
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn favorita_to_post(f: &Favorita) -> Post {
+    Post {
+        id: f.id,
+        fuente: f.fuente,
+        tags: f.tags.clone(),
+        score: f.score,
+        thumb: f.thumb.clone(),
+        view: f.view.clone(),
+        full: f.full.clone(),
+        width: f.width,
+        height: f.height,
+        is_video: f.is_video,
+    }
+}
+
 impl FemApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, tags: String) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, cli_tag: Option<String>) -> Self {
+        let store = Store::load();
+        let (fuente, contenido, orden) = (
+            store.perfil.fuente,
+            store.perfil.contenido,
+            store.perfil.orden,
+        );
+        let tags = cli_tag.unwrap_or_else(|| store.perfil.tag_inicial.clone());
+
         let agent = Arc::new(
             ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(30))
@@ -72,7 +129,7 @@ impl FemApp {
             tx_msg.clone(),
             rx_search,
         );
-        jobs::spawn_view_thread(ctx.clone(), agent, tx_msg, rx_view);
+        jobs::spawn_view_thread(ctx.clone(), agent.clone(), tx_msg.clone(), rx_view);
 
         cc.egui_ctx.all_styles_mut(|style| {
             style.visuals.selection.bg_fill = ACCENT;
@@ -84,18 +141,24 @@ impl FemApp {
 
         let mut app = Self {
             ctx,
+            agent,
             live_gen,
+            tx: tx_msg,
             tx_search,
             tx_view,
             rx: rx_msg,
+            store,
+            tab: Tab::Galeria,
             gen_id: 0,
+            thumb_gen: 0,
             tags,
-            source: Source::Safebooru,
-            rating: Rating::Safe,
             page: 0,
             posts: Vec::new(),
             busy: false,
             thumbs: HashMap::new(),
+            fav_posts: Vec::new(),
+            focus: 0,
+            focus_scroll: false,
             view_idx: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -103,13 +166,43 @@ impl FemApp {
             full_id: None,
             full_loading: false,
             full_bytes: None,
-            status: String::from("FemHeaven listo"),
+            avatar: None,
+            status: String::from("FemHeaven lista"),
         };
+        // Preferencias guardadas mandan en el arranque.
+        app.store.perfil.fuente = fuente;
+        app.store.perfil.contenido = contenido;
+        app.store.perfil.orden = orden;
+        app.rebuild_fav_posts();
+        app.load_avatar_texture();
+        app.ensure_fav_thumbs();
         app.start_search(0);
         app
     }
 
+    // ---------- pestañas ----------
+
+    fn set_tab(&mut self, tab: Tab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.close_viewer();
+        self.focus = 0;
+        self.focus_scroll = true;
+        if tab == Tab::Favoritas {
+            self.ensure_fav_thumbs();
+        }
+    }
+
     // ---------- estado / red ----------
+
+    /// Búsqueda iniciada por la usuaria: además se anota en el historial.
+    fn user_search(&mut self, page: usize) {
+        let tags = self.tags.trim().to_string();
+        self.store.push_historial(&tags);
+        self.start_search(page);
+    }
 
     fn start_search(&mut self, page: usize) {
         let tags = self.tags.trim().to_string();
@@ -120,21 +213,22 @@ impl FemApp {
         self.gen_id = self.live_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.page = page;
         self.busy = true;
-        self.view_idx = None;
-        self.full = None;
-        self.full_bytes = None;
-        self.full_loading = false;
+        self.focus = 0;
+        self.focus_scroll = true;
+        self.close_viewer();
         self.status = format!(
-            "buscando «{tags}» en {} · {} …",
-            self.source.label(),
-            self.rating.label()
+            "buscando «{tags}» en {} · {} · {} …",
+            self.store.perfil.fuente.label(),
+            self.store.perfil.contenido.label(),
+            self.store.perfil.orden.label(),
         );
         let job = SearchJob::Fetch {
             gen_id: self.gen_id,
-            source: self.source,
+            source: self.store.perfil.fuente,
             tags,
             page,
-            rating: self.rating,
+            rating: self.store.perfil.contenido,
+            sort: self.store.perfil.orden,
         };
         if self.tx_search.send(job).is_err() {
             self.status = "el hilo de búsqueda ha muerto".into();
@@ -159,9 +253,11 @@ impl FemApp {
                     };
                     self.evict_thumbs();
                 }
-                Msg::Thumb { gen_id, id, image } if gen_id == self.gen_id => {
+                Msg::Thumb { gen_id, id, image }
+                    if gen_id == self.gen_id || gen_id == self.thumb_gen =>
+                {
                     if debug {
-                        eprintln!("[fh] miniatura #{} lista", id);
+                        eprintln!("[fh] miniatura #{id} lista");
                     }
                     let (w, h) = (image.width() as usize, image.height() as usize);
                     let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], image.as_raw());
@@ -201,6 +297,27 @@ impl FemApp {
                     self.busy = false;
                     self.full_loading = false;
                 }
+                Msg::FavSaved {
+                    id,
+                    fuente,
+                    archivo,
+                } => {
+                    if let Some(pos) = self.store.find_favorita(fuente, id) {
+                        self.store.favoritas[pos].archivo = archivo.clone();
+                        self.store.save_favoritas();
+                    }
+                    self.status = format!("favorita guardada: {archivo}");
+                }
+                Msg::FavFail { id, fuente, msg } => {
+                    // La entrada quedó a medias: la quitamos.
+                    self.store.remove_favorita(fuente, id);
+                    self.rebuild_fav_posts();
+                    self.status = format!("no pude guardar la favorita: {msg}");
+                }
+                Msg::Avatar { path } => match self.save_avatar_from(&path) {
+                    Ok(()) => self.status = "foto de perfil guardada".into(),
+                    Err(e) => self.status = format!("avatar: {e:#}"),
+                },
                 _ => {} // mensajes de generaciones antiguas
             }
         }
@@ -214,9 +331,213 @@ impl FemApp {
             .posts
             .iter()
             .map(|p| p.id)
+            .chain(self.fav_posts.iter().map(|p| p.id))
             .chain(self.full_id)
             .collect();
         self.thumbs.retain(|id, _| keep.contains(id));
+    }
+
+    // ---------- favoritas ----------
+
+    fn active_list(&self) -> &[Post] {
+        if self.tab == Tab::Favoritas {
+            &self.fav_posts
+        } else {
+            &self.posts
+        }
+    }
+
+    fn active_len(&self) -> usize {
+        self.active_list().len()
+    }
+
+    fn rebuild_fav_posts(&mut self) {
+        self.fav_posts = self.store.favoritas.iter().map(favorita_to_post).collect();
+    }
+
+    fn ensure_fav_thumbs(&mut self) {
+        let thumbs: Vec<(u64, String)> = self
+            .fav_posts
+            .iter()
+            .filter(|p| !p.thumb.is_empty() && !self.thumbs.contains_key(&p.id))
+            .map(|p| (p.id, p.thumb.clone()))
+            .collect();
+        if thumbs.is_empty() {
+            return;
+        }
+        self.thumb_gen = self.live_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (ctx, agent, live, tx, thumb_gen) = (
+            self.ctx.clone(),
+            self.agent.clone(),
+            self.live_gen.clone(),
+            self.tx.clone(),
+            self.thumb_gen,
+        );
+        std::thread::spawn(move || jobs::thumb_batch(ctx, agent, live, tx, thumb_gen, thumbs));
+    }
+
+    /// Alterna la favorita en la posición `idx` de la lista activa.
+    fn toggle_fav(&mut self, idx: usize) {
+        let Some(p) = self.active_list().get(idx).cloned() else {
+            return;
+        };
+        let fuente = p.fuente;
+
+        if self.store.find_favorita(fuente, p.id).is_some() {
+            self.store.remove_favorita(fuente, p.id);
+            self.rebuild_fav_posts();
+            self.status = format!("quitada de favoritas: #{}", p.id);
+            if self.tab == Tab::Favoritas && self.view_idx.is_some() {
+                if self.fav_posts.is_empty() {
+                    self.close_viewer();
+                } else {
+                    let next = idx.min(self.fav_posts.len() - 1);
+                    self.show_post(next);
+                }
+            }
+            return;
+        }
+
+        let fav = Favorita {
+            id: p.id,
+            fuente,
+            tags: p.tags.clone(),
+            score: p.score,
+            thumb: p.thumb.clone(),
+            view: p.view.clone(),
+            full: p.full.clone(),
+            width: p.width,
+            height: p.height,
+            is_video: p.is_video,
+            archivo: String::new(),
+            fecha: now_secs(),
+        };
+        self.store.add_favorita(fav);
+        self.rebuild_fav_posts();
+
+        // Si la imagen ya está en memoria, la copiamos sin volver a bajarla.
+        if self.full_id == Some(p.id)
+            && let Some(bytes) = self.full_bytes.clone()
+        {
+            let base = self.file_base(&p);
+            match jobs::write_into(&data::favoritas_dir(), &bytes, &base) {
+                Ok(path) => {
+                    let archivo = path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if let Some(pos) = self.store.find_favorita(fuente, p.id) {
+                        self.store.favoritas[pos].archivo = archivo.clone();
+                        self.store.save_favoritas();
+                    }
+                    self.status = format!("favorita: {archivo}");
+                }
+                Err(e) => {
+                    self.store.remove_favorita(fuente, p.id);
+                    self.rebuild_fav_posts();
+                    self.status = format!("no pude guardar: {e:#}");
+                }
+            }
+            return;
+        }
+
+        if p.save_url().is_empty() {
+            self.store.remove_favorita(fuente, p.id);
+            self.rebuild_fav_posts();
+            self.status = format!("#{}: sin archivo", p.id);
+            return;
+        }
+        let base = self.file_base(&p);
+        let job = ViewJob::Fav {
+            id: p.id,
+            fuente,
+            url: p.save_url().to_string(),
+            base,
+        };
+        if self.tx_view.send(job).is_ok() {
+            self.status = format!("guardando #{} en favoritas…", p.id);
+        }
+    }
+
+    // ---------- avatar ----------
+
+    fn load_avatar_texture(&mut self) {
+        self.avatar = None;
+        let path = self.store.perfil.avatar.clone();
+        if path.is_empty() {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(img) = jobs::decode_capped(&bytes, 512) else {
+            return;
+        };
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], img.as_raw());
+        let handle = self
+            .ctx
+            .load_texture("avatar", ci, egui::TextureOptions::LINEAR);
+        self.avatar = Some(Tex { handle, w, h });
+    }
+
+    fn save_avatar_from(&mut self, path: &str) -> Result<()> {
+        let bytes = std::fs::read(path).with_context(|| format!("no pude leer {path}"))?;
+        let img = jobs::decode_capped(&bytes, 512).context("esa imagen no la entiendo")?;
+        let dest = data::avatar_path();
+        img.save(&dest)
+            .with_context(|| format!("no pude escribir {}", dest.display()))?;
+        self.store.set_avatar(&dest);
+        self.load_avatar_texture();
+        Ok(())
+    }
+
+    fn paste_avatar(&mut self) {
+        let res = (|| -> Result<std::path::PathBuf> {
+            let mut cb = arboard::Clipboard::new().context("no puedo abrir el portapapeles")?;
+            let img = cb
+                .get_image()
+                .context("en el portapapeles no hay una imagen")?;
+            let (w, h) = (img.width as u32, img.height as u32);
+            let bytes = img.bytes.into_owned();
+            let rgba = image::RgbaImage::from_raw(w, h, bytes)
+                .context("tamaño raro en el portapapeles")?;
+            let dest = data::avatar_path();
+            rgba.save(&dest)
+                .with_context(|| format!("no pude escribir {}", dest.display()))?;
+            Ok(dest)
+        })();
+        match res {
+            Ok(dest) => {
+                self.store.set_avatar(&dest);
+                self.load_avatar_texture();
+                self.status = "foto de perfil pegada".into();
+            }
+            Err(e) => self.status = format!("portapapeles: {e:#}"),
+        }
+    }
+
+    fn pick_avatar_file(&mut self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("zenity")
+                .arg("--file-selection")
+                .args(["--title", "Elige tu foto de perfil"])
+                .args([
+                    "--file-filter",
+                    "Imágenes | *.png *.jpg *.jpeg *.webp *.gif *.bmp",
+                ])
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
+                let path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if !path.is_empty() {
+                    let _ = tx.send(Msg::Avatar { path });
+                }
+            }
+        });
+        self.status = "eligiendo archivo…".into();
     }
 
     // ---------- visor ----------
@@ -229,7 +550,7 @@ impl FemApp {
         self.full_bytes = None;
         self.full_id = None;
         self.full_loading = false;
-        let Some(p) = self.posts.get(idx) else {
+        let Some(p) = self.active_list().get(idx).cloned() else {
             return;
         };
         self.full_id = Some(p.id);
@@ -252,7 +573,7 @@ impl FemApp {
     }
 
     fn step(&mut self, delta: i32) {
-        let n = self.posts.len() as i32;
+        let n = self.active_len() as i32;
         if n == 0 {
             return;
         }
@@ -274,7 +595,7 @@ impl FemApp {
     // ---------- guardado ----------
 
     fn file_base(&self, p: &Post) -> String {
-        let src = self.source.label().to_ascii_lowercase().replace('.', "");
+        let src = p.fuente.label().to_ascii_lowercase().replace('.', "");
         let tags: Vec<String> = p
             .tags
             .split_whitespace()
@@ -301,7 +622,7 @@ impl FemApp {
     }
 
     fn save_post(&mut self, idx: usize) {
-        let Some(p) = self.posts.get(idx).cloned() else {
+        let Some(p) = self.active_list().get(idx).cloned() else {
             return;
         };
         let base = self.file_base(&p);
@@ -331,47 +652,132 @@ impl FemApp {
     // ---------- barra superior ----------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+
+            if let Some(t) = &self.avatar {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                ui.painter().image(
+                    t.handle.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            let nick = self.store.perfil.nickname.clone();
+            if !nick.is_empty() {
+                ui.label(RichText::new(nick).strong().color(ACCENT));
+            }
+            ui.separator();
+
+            let mut pending: Option<Tab> = None;
+            for t in [Tab::Galeria, Tab::Favoritas, Tab::Perfil] {
+                if ui.selectable_label(self.tab == t, t.label()).clicked() {
+                    pending = Some(t);
+                }
+            }
+            if let Some(t) = pending {
+                self.set_tab(t);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let favs = self.store.favoritas.len();
+                ui.label(RichText::new(format!("♥ {favs}")).color(ACCENT).strong());
+            });
+        });
+
+        if self.tab != Tab::Galeria {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add_space(6.0);
 
             let src = egui::ComboBox::from_label("fuente:")
-                .selected_text(self.source.label())
+                .selected_text(self.store.perfil.fuente.label())
                 .show_ui(ui, |ui| {
                     for s in Source::ALL {
-                        ui.selectable_value(&mut self.source, s, s.label());
+                        ui.selectable_value(&mut self.store.perfil.fuente, s, s.label());
                     }
                 });
             if src.response.changed() {
-                self.start_search(0);
+                self.store.save_perfil();
+                self.user_search(0);
             }
 
             let rat = egui::ComboBox::from_label("contenido:")
-                .selected_text(self.rating.label())
+                .selected_text(self.store.perfil.contenido.label())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.rating, Rating::Safe, "solo seguro");
-                    ui.selectable_value(&mut self.rating, Rating::All, "todo");
+                    ui.selectable_value(
+                        &mut self.store.perfil.contenido,
+                        Rating::Seguro,
+                        Rating::Seguro.label(),
+                    );
+                    ui.selectable_value(
+                        &mut self.store.perfil.contenido,
+                        Rating::Todo,
+                        Rating::Todo.label(),
+                    );
                 });
             if rat.response.changed() {
-                self.start_search(0);
+                self.store.save_perfil();
+                self.user_search(0);
+            }
+
+            let ord = egui::ComboBox::from_label("orden:")
+                .selected_text(self.store.perfil.orden.label())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.store.perfil.orden,
+                        Sort::Reciente,
+                        Sort::Reciente.label(),
+                    );
+                    ui.selectable_value(
+                        &mut self.store.perfil.orden,
+                        Sort::Puntaje,
+                        Sort::Puntaje.label(),
+                    );
+                });
+            if ord.response.changed() {
+                self.store.save_perfil();
+                self.user_search(0);
             }
 
             let te = ui.add(
                 egui::TextEdit::singleline(&mut self.tags)
                     .hint_text("femboy · anime · …")
-                    .desired_width(280.0),
+                    .desired_width(240.0),
             );
             if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                self.start_search(0);
+                self.user_search(0);
             }
             if ui.button("Buscar").clicked() {
-                self.start_search(0);
+                self.user_search(0);
+            }
+
+            // Historial en un popup.
+            let hist: Vec<String> = self.store.historial.clone();
+            let mut pick: Option<String> = None;
+            ui.menu_button("⏱", |ui| {
+                if hist.is_empty() {
+                    ui.label("todavía sin búsquedas");
+                }
+                for h in &hist {
+                    if ui.button(h).clicked() {
+                        pick = Some(h.clone());
+                        ui.close();
+                    }
+                }
+            });
+            if let Some(h) = pick {
+                self.tags = h;
+                self.user_search(0);
             }
 
             if ui.button("<").clicked() && self.page > 0 {
-                self.start_search(self.page - 1);
+                self.user_search(self.page - 1);
             }
             if ui.button(">").clicked() {
-                self.start_search(self.page + 1);
+                self.user_search(self.page + 1);
             }
             ui.label(format!("pág {}", self.page + 1));
 
@@ -393,9 +799,11 @@ impl FemApp {
             ui.label(RichText::new(status).color(ACCENT).strong());
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let hint = if self.view_idx.is_some() {
-                    "← → imagen · rueda zoom · arrastrar · S guardar · r reset · Esc vuelve"
+                    "← → imagen · rueda zoom · F favorita · S guardar · Esc vuelve"
+                } else if self.tab == Tab::Perfil {
+                    "todo se guarda solo en ~/FemHeavenData"
                 } else {
-                    "clic abrir · clic der guardar · Enter buscar · destino ~/Pictures/FemHeaven"
+                    "flechas mover · Enter abrir · F favorita · clic der guardar · destino ~/FemHeavenData"
                 };
                 ui.label(RichText::new(hint).weak());
             });
@@ -405,8 +813,11 @@ impl FemApp {
     // ---------- cuadrícula ----------
 
     fn draw_grid(&mut self, ui: &mut egui::Ui) {
-        if self.posts.is_empty() {
-            let text = if self.busy {
+        let count = self.active_len();
+        if count == 0 {
+            let text = if self.tab == Tab::Favoritas {
+                "aún no tienes favoritas — pulsa F sobre cualquier imagen"
+            } else if self.busy {
                 "buscando…"
             } else {
                 "sin nada que mostrar — escribe un tag arriba"
@@ -426,24 +837,71 @@ impl FemApp {
         let cols = (((ui.available_width() + GAP) / (CELL + GAP)) as usize).max(1);
         let mut opened: Option<usize> = None;
         let mut saved: Option<usize> = None;
+        let mut fav: Option<usize> = None;
 
+        // Navegación con teclado (si no se está escribiendo en un campo).
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let mut focus = self.focus;
+            if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                focus = (focus + 1).min(count - 1);
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                focus = focus.saturating_sub(1);
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                focus = (focus + cols).min(count - 1);
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                focus = focus.saturating_sub(cols);
+            }
+            if focus != self.focus {
+                self.focus = focus;
+                self.focus_scroll = true;
+            }
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                opened = Some(self.focus);
+            }
+            if ui.input(|i| i.key_pressed(Key::F)) {
+                fav = Some(self.focus);
+            }
+        }
+        self.focus = self.focus.min(count - 1);
+
+        let focus = self.focus;
+        let scroll_now = self.focus_scroll;
         ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (row_i, row) in self.posts.chunks(cols).enumerate() {
+                let rows = count.div_ceil(cols);
+                for row in 0..rows {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
-                        for (col_i, p) in row.iter().enumerate() {
-                            let idx = row_i * cols + col_i;
+                        let start = row * cols;
+                        let end = (start + cols).min(count);
+                        for idx in start..end {
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(CELL, CELL), Sense::click());
-                            paint_cell(ui, rect, &resp, p, &self.thumbs);
+                            let p = &self.active_list()[idx];
+                            let is_fav =
+                                self.store.find_favorita(p.fuente, p.id).is_some();
+                            paint_cell(
+                                ui,
+                                rect,
+                                &resp,
+                                p,
+                                &self.thumbs,
+                                idx == focus,
+                                is_fav,
+                            );
                             if resp.clicked() {
-                                opened = Some(idx);
+                                opened.get_or_insert(idx);
                             }
                             if resp.secondary_clicked() {
-                                saved = Some(idx);
+                                saved.get_or_insert(idx);
+                            }
+                            if idx == focus && scroll_now {
+                                resp.scroll_to_me(Some(Align::Center));
                             }
                             let tags_short: String = p.tags.chars().take(150).collect();
                             let dims = if p.width > 0 && p.height > 0 {
@@ -452,7 +910,7 @@ impl FemApp {
                                 String::new()
                             };
                             resp.on_hover_text(format!(
-                                "#{id} · {score} pts{dims}\n{tags_short}\n\nclic: abrir · clic der: guardar",
+                                "#{id} · {score} pts{dims}\n{tags_short}\n\nclic: abrir · clic der: guardar · F: favorita",
                                 id = p.id,
                                 score = p.score,
                             ));
@@ -460,12 +918,16 @@ impl FemApp {
                     });
                 }
             });
+        self.focus_scroll = false;
 
         if let Some(i) = opened {
             self.show_post(i);
         }
         if let Some(i) = saved {
             self.save_post(i);
+        }
+        if let Some(i) = fav {
+            self.toggle_fav(i);
         }
     }
 
@@ -475,12 +937,12 @@ impl FemApp {
         let Some(idx) = self.view_idx else {
             return;
         };
-        if idx >= self.posts.len() {
+        if idx >= self.active_len() {
             self.close_viewer();
             return;
         }
-        let p = self.posts[idx].clone();
-        let n = self.posts.len();
+        let p = self.active_list()[idx].clone();
+        let n = self.active_len();
 
         let area = ui.available_rect_before_wrap();
         ui.painter()
@@ -536,31 +998,36 @@ impl FemApp {
             );
         }
 
-        // teclado
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.close_viewer();
-            return;
-        }
-        if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
-            self.step(1);
-            return;
-        }
-        if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
-            self.step(-1);
-            return;
-        }
-        if ui.input(|i| i.key_pressed(Key::S)) {
-            self.save_post(idx);
-        }
-        if ui.input(|i| i.key_pressed(Key::Minus)) {
-            self.zoom = (self.zoom * 0.8).clamp(0.1, 16.0);
-        }
-        if ui.input(|i| i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus)) {
-            self.zoom = (self.zoom * 1.25).clamp(0.1, 16.0);
-        }
-        if ui.input(|i| i.key_pressed(Key::Num0) || i.key_pressed(Key::R)) {
-            self.zoom = 1.0;
-            self.pan = Vec2::ZERO;
+        // teclado (nada si se está escribiendo en un campo)
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.close_viewer();
+                return;
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                self.step(1);
+                return;
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                self.step(-1);
+                return;
+            }
+            if ui.input(|i| i.key_pressed(Key::F)) {
+                self.toggle_fav(idx);
+            }
+            if ui.input(|i| i.key_pressed(Key::S)) {
+                self.save_post(idx);
+            }
+            if ui.input(|i| i.key_pressed(Key::Minus)) {
+                self.zoom = (self.zoom * 0.8).clamp(0.1, 16.0);
+            }
+            if ui.input(|i| i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus)) {
+                self.zoom = (self.zoom * 1.25).clamp(0.1, 16.0);
+            }
+            if ui.input(|i| i.key_pressed(Key::Num0) || i.key_pressed(Key::R)) {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+            }
         }
 
         // rueda y arrastre
@@ -578,6 +1045,7 @@ impl FemApp {
         }
 
         // HUD inferior
+        let is_fav = self.store.find_favorita(p.fuente, p.id).is_some();
         let bar_h = 24.0;
         let bar = Rect::from_min_size(
             Pos2::new(area.left(), area.bottom() - bar_h),
@@ -585,9 +1053,10 @@ impl FemApp {
         );
         ui.painter()
             .rect_filled(bar, 0.0, Color32::from_black_alpha(170));
-        let tags_short: String = p.tags.chars().take(60).collect();
+        let heart = if is_fav { " ♥ favorita" } else { "" };
+        let tags_short: String = p.tags.chars().take(52).collect();
         let info = format!(
-            " {i}/{n} · #{id} · zoom {z:.0}% · {tags}",
+            " {i}/{n} · #{id} · zoom {z:.0}%{heart} · {tags}",
             i = idx + 1,
             n = n,
             id = p.id,
@@ -601,10 +1070,220 @@ impl FemApp {
             FontId::proportional(13.0),
             Color32::LIGHT_GRAY,
         );
+        if is_fav {
+            ui.painter().text(
+                Pos2::new(bar.right() - 10.0, bar.center().y),
+                Align2::RIGHT_CENTER,
+                "F para quitar",
+                FontId::proportional(12.0),
+                ACCENT,
+            );
+        }
+    }
+
+    // ---------- perfil ----------
+
+    fn draw_profile(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    // avatar
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 10.0, Color32::from_rgb(32, 30, 40));
+                    if let Some(t) = &self.avatar {
+                        let inner = rect.shrink(3.0);
+                        ui.painter().image(
+                            t.handle.id(),
+                            inner,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "🌸",
+                            FontId::proportional(40.0),
+                            Color32::from_rgb(120, 120, 140),
+                        );
+                    }
+
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Tu rincón").strong().size(20.0));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("nickname:");
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut self.store.perfil.nickname)
+                                    .hint_text("cómo te llamas…")
+                                    .desired_width(240.0),
+                            );
+                            if te.changed() {
+                                self.store.save_perfil();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("elegir foto…").clicked() {
+                                self.pick_avatar_file();
+                            }
+                            if ui.button("pegar del portapapeles").clicked() {
+                                self.paste_avatar();
+                            }
+                            if !self.store.perfil.avatar.is_empty()
+                                && ui.button("quitar foto").clicked()
+                            {
+                                self.store.clear_avatar();
+                                self.avatar = None;
+                                self.status = "foto quitada".into();
+                            }
+                        });
+                    });
+                });
+
+                // preferencias
+                ui.add_space(16.0);
+                ui.label(RichText::new("Preferencias").strong().size(16.0));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("fuente:");
+                    let c = egui::ComboBox::from_id_salt("pf-src")
+                        .selected_text(self.store.perfil.fuente.label())
+                        .show_ui(ui, |ui| {
+                            for s in Source::ALL {
+                                ui.selectable_value(&mut self.store.perfil.fuente, s, s.label());
+                            }
+                        });
+                    if c.response.changed() {
+                        self.store.save_perfil();
+                    }
+
+                    ui.label("contenido:");
+                    let c = egui::ComboBox::from_id_salt("pf-rat")
+                        .selected_text(self.store.perfil.contenido.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.store.perfil.contenido,
+                                Rating::Seguro,
+                                Rating::Seguro.label(),
+                            );
+                            ui.selectable_value(
+                                &mut self.store.perfil.contenido,
+                                Rating::Todo,
+                                Rating::Todo.label(),
+                            );
+                        });
+                    if c.response.changed() {
+                        self.store.save_perfil();
+                    }
+
+                    ui.label("orden:");
+                    let c = egui::ComboBox::from_id_salt("pf-ord")
+                        .selected_text(self.store.perfil.orden.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.store.perfil.orden,
+                                Sort::Reciente,
+                                Sort::Reciente.label(),
+                            );
+                            ui.selectable_value(
+                                &mut self.store.perfil.orden,
+                                Sort::Puntaje,
+                                Sort::Puntaje.label(),
+                            );
+                        });
+                    if c.response.changed() {
+                        self.store.save_perfil();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("tag de arranque:");
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut self.store.perfil.tag_inicial)
+                            .hint_text("femboy")
+                            .desired_width(240.0),
+                    );
+                    if te.changed() {
+                        self.store.save_perfil();
+                    }
+                });
+
+                // favoritas
+                ui.add_space(16.0);
+                ui.label(RichText::new("Favoritas").strong().size(16.0));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let n = self.store.favoritas.len();
+                    let s = if n == 1 { "" } else { "s" };
+                    ui.label(format!("llevas {n} imagen{s} guardada{s}"));
+                    if ui.button("ver favoritas ♥").clicked() {
+                        self.set_tab(Tab::Favoritas);
+                    }
+                    if n > 0 && ui.button("abrir carpeta").clicked() {
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(data::favoritas_dir())
+                            .spawn();
+                    }
+                });
+
+                // historial
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Historial de búsquedas").strong().size(16.0));
+                    if !self.store.historial.is_empty() && ui.small_button("borrar").clicked() {
+                        self.store.clear_historial();
+                    }
+                });
+                ui.add_space(4.0);
+                let hist = self.store.historial.clone();
+                if hist.is_empty() {
+                    ui.label(RichText::new("todavía nada — busca algo y quedará aquí").weak());
+                } else {
+                    let mut pick: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for h in &hist {
+                            if ui.button(h).clicked() {
+                                pick = Some(h.clone());
+                            }
+                        }
+                    });
+                    if let Some(h) = pick {
+                        self.tags = h;
+                        self.set_tab(Tab::Galeria);
+                        self.user_search(0);
+                    }
+                }
+
+                // datos
+                ui.add_space(16.0);
+                ui.label(RichText::new("Datos").strong().size(16.0));
+                ui.label(
+                    RichText::new(format!("{}", self.store.dir.display()))
+                        .weak()
+                        .monospace(),
+                );
+                ui.label(
+                    RichText::new(
+                        "perfil.json · favoritas.json · historial.json · descargas/ · favoritas/",
+                    )
+                    .weak(),
+                );
+            });
     }
 }
 
-fn paint_cell(ui: &egui::Ui, rect: Rect, resp: &Response, p: &Post, thumbs: &HashMap<u64, Tex>) {
+fn paint_cell(
+    ui: &egui::Ui,
+    rect: Rect,
+    resp: &Response,
+    p: &Post,
+    thumbs: &HashMap<u64, Tex>,
+    focused: bool,
+    is_fav: bool,
+) {
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 6.0, Color32::from_rgb(20, 20, 26));
     match thumbs.get(&p.id) {
@@ -631,6 +1310,15 @@ fn paint_cell(ui: &egui::Ui, rect: Rect, resp: &Response, p: &Post, thumbs: &Has
             );
         }
     }
+    if is_fav {
+        painter.text(
+            Pos2::new(rect.right() - 8.0, rect.top() + 6.0),
+            Align2::RIGHT_TOP,
+            "♥",
+            FontId::proportional(15.0),
+            ACCENT,
+        );
+    }
     // barra inferior con id y puntaje
     let bh = 15.0;
     let b = Rect::from_min_size(
@@ -645,8 +1333,16 @@ fn paint_cell(ui: &egui::Ui, rect: Rect, resp: &Response, p: &Post, thumbs: &Has
         FontId::proportional(10.5),
         Color32::from_rgb(215, 215, 225),
     );
-    if resp.hovered() {
-        painter.rect_stroke(rect, 6.0, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+    if focused {
+        ui.painter()
+            .rect_stroke(rect, 6.0, Stroke::new(2.5, ACCENT), StrokeKind::Outside);
+    } else if resp.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            6.0,
+            Stroke::new(2.0, Color32::WHITE),
+            StrokeKind::Outside,
+        );
     }
 }
 
@@ -659,12 +1355,10 @@ impl eframe::App for FemApp {
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("bottom").show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.view_idx.is_some() {
-                self.draw_viewer(ui);
-            } else {
-                self.draw_grid(ui);
-            }
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Perfil => self.draw_profile(ui),
+            _ if self.view_idx.is_some() => self.draw_viewer(ui),
+            _ => self.draw_grid(ui),
         });
     }
 }

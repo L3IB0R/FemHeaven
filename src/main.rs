@@ -1,12 +1,13 @@
 //! FemHeaven — galería de imágenes (boorus) con visor integrado.
 //!
 //! Uso:
-//!   femheaven                → arranca con el tag «femboy»
+//!   femheaven                → arranca con tu tag de perfil (o «femboy»)
 //!   femheaven "mi tag"       → arranca con ese tag
 //!   femheaven --selftest     → prueba la red, el decodificador y el guardado
 
 mod app;
 mod booru;
+mod data;
 mod jobs;
 
 use anyhow::Result;
@@ -15,9 +16,11 @@ use eframe::egui;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--selftest") {
-        return jobs::selftest();
+        jobs::selftest()?;
+        return data::selftest();
     }
-    let tags = args.get(1).cloned().unwrap_or_else(|| "femboy".to_string());
+    // El tag de la línea de mandos manda sobre el del perfil.
+    let cli_tag = args.get(1).cloned();
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -28,7 +31,7 @@ fn main() -> Result<()> {
     eframe::run_native(
         "FemHeaven",
         opts,
-        Box::new(move |cc| Ok(Box::new(app::FemApp::new(cc, tags)) as Box<dyn eframe::App>)),
+        Box::new(move |cc| Ok(Box::new(app::FemApp::new(cc, cli_tag)) as Box<dyn eframe::App>)),
     )?;
     Ok(())
 }

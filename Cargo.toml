@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+arboard = "3.7.0"
 eframe = "0.37.0"
 image = "0.25.10"
 serde = { version = "1.0.229", features = ["derive"] }

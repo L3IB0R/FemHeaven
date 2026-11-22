@@ -1,7 +1,7 @@
-//! Hilos de red: búsqueda, miniaturas, imágenes completas y guardado.
+//! Hilos de red: búsqueda, miniaturas, imágenes completas, guardado y favoritas.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -9,7 +9,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use anyhow::{Context, Result};
 use image::GenericImageView;
 
-use crate::booru::{self, Post, Rating, Source, UA};
+use crate::booru::{self, Post, Rating, Sort, Source, UA};
+use crate::data;
 use eframe::egui;
 
 pub enum SearchJob {
@@ -19,6 +20,7 @@ pub enum SearchJob {
         tags: String,
         page: usize,
         rating: Rating,
+        sort: Sort,
     },
 }
 
@@ -30,6 +32,13 @@ pub enum ViewJob {
     },
     Save {
         gen_id: u64,
+        url: String,
+        base: String,
+    },
+    /// Copia una imagen a `favoritas/` y avisa con el nombre final.
+    Fav {
+        id: u64,
+        fuente: Source,
         url: String,
         base: String,
     },
@@ -59,6 +68,21 @@ pub enum Msg {
         gen_id: u64,
         msg: String,
     },
+    /// La favorita ya está en disco: `archivo` es su nombre definitivo.
+    FavSaved {
+        id: u64,
+        fuente: Source,
+        archivo: String,
+    },
+    FavFail {
+        id: u64,
+        fuente: Source,
+        msg: String,
+    },
+    /// zenity devolvió una ruta elegida por la usuaria.
+    Avatar {
+        path: String,
+    },
 }
 
 fn cache_dir() -> PathBuf {
@@ -71,11 +95,6 @@ fn cache_dir() -> PathBuf {
         })
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("femheaven")
-}
-
-pub fn pictures_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("Pictures").join("FemHeaven")
 }
 
 fn fnv64(url: &str) -> u64 {
@@ -141,15 +160,21 @@ pub fn guess_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Guarda bytes en ~/Pictures/FemHeaven/<base>.<ext>.
-pub fn write_picture(bytes: &[u8], base: &str) -> Result<String> {
-    let dir = pictures_dir();
-    std::fs::create_dir_all(&dir).context("no pude crear ~/Pictures/FemHeaven")?;
+/// Escribe `bytes` en `dir/<base>.<ext>` sin pisar nada que ya exista.
+/// Devuelve la ruta final.
+pub fn write_into(dir: &Path, bytes: &[u8], base: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("no pude crear {}", dir.display()))?;
     let path = dir.join(format!("{base}.{}", guess_ext(bytes)));
-    if path.exists() {
-        return Ok(format!("ya estaba: {}", path.display()));
+    if !path.exists() {
+        std::fs::write(&path, bytes)
+            .with_context(|| format!("no pude escribir {}", path.display()))?;
     }
-    std::fs::write(&path, bytes).with_context(|| format!("no pude escribir {}", path.display()))?;
+    Ok(path)
+}
+
+/// Guarda una descarga normal en `~/FemHeavenData/descargas/`.
+pub fn write_picture(bytes: &[u8], base: &str) -> Result<String> {
+    let path = write_into(&data::descargas_dir(), bytes, base)?;
     Ok(format!("guardada: {}", path.display()))
 }
 
@@ -168,8 +193,9 @@ pub fn spawn_search_thread(
                 tags,
                 page,
                 rating,
+                sort,
             } = job;
-            match booru::fetch(&agent, source, &tags, page, rating) {
+            match booru::fetch(&agent, source, &tags, page, rating, sort) {
                 Ok(posts) => {
                     let thumbs: Vec<(u64, String)> = posts
                         .iter()
@@ -195,7 +221,9 @@ pub fn spawn_search_thread(
     });
 }
 
-fn thumb_batch(
+/// Descarga un lote de miniaturas en paralelo. Se detiene si `live_gen`
+/// deja de valer `gen_id` (búsqueda nueva).
+pub fn thumb_batch(
     ctx: egui::Context,
     agent: Arc<ureq::Agent>,
     live_gen: Arc<AtomicU64>,
@@ -242,6 +270,39 @@ pub fn spawn_view_thread(
 ) {
     std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
+            // Las favoritas no dependen de la generación de búsqueda.
+            if let ViewJob::Fav {
+                id,
+                fuente,
+                url,
+                base,
+            } = job
+            {
+                let res = fetch_bytes(&agent, &url, true)
+                    .and_then(|b| write_into(&data::favoritas_dir(), &b, &base));
+                match res {
+                    Ok(path) => {
+                        let archivo = path
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let _ = tx.send(Msg::FavSaved {
+                            id,
+                            fuente,
+                            archivo,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::FavFail {
+                            id,
+                            fuente,
+                            msg: format!("{e:#}"),
+                        });
+                    }
+                }
+                ctx.request_repaint();
+                continue;
+            }
             let (gen_id, res): (u64, Result<Msg>) = match job {
                 ViewJob::View { gen_id, id, url } => (
                     gen_id,
@@ -263,6 +324,7 @@ pub fn spawn_view_thread(
                         .and_then(|b| write_picture(&b, &base))
                         .map(|path| Msg::Saved { gen_id, path }),
                 ),
+                ViewJob::Fav { .. } => unreachable!("ya tratado arriba"),
             };
             match res {
                 Ok(msg) => {
@@ -282,8 +344,15 @@ pub fn spawn_view_thread(
 
 pub fn selftest() -> Result<()> {
     let a = agent();
+    let _ = data::Store::load(); // crea carpetas
     for s in Source::ALL {
-        let posts = booru::fetch(&a, s, "femboy", 0, Rating::Safe)?;
+        // Yande no tiene tag «femboy»: probamos con un tag que sí existe.
+        let tag = if s == Source::Yande {
+            "hu_tao"
+        } else {
+            "femboy"
+        };
+        let posts = booru::fetch(&a, s, tag, 0, Rating::Todo, Sort::Reciente)?;
         println!("{}: {} posts", s.label(), posts.len());
         let Some(p) = posts.first() else {
             println!("  (sin resultados)");
@@ -311,6 +380,9 @@ pub fn selftest() -> Result<()> {
             let path = write_picture(&b, &base)?;
             println!("  disco: {path}");
         }
+        // Orden por puntaje, donde la fuente lo soporta.
+        let top = booru::fetch(&a, s, tag, 0, Rating::Todo, Sort::Puntaje)?;
+        println!("  orden por puntaje: {} posts", top.len());
     }
     println!("TODO OK");
     Ok(())

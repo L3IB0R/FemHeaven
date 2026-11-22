@@ -1,0 +1,278 @@
+//! Datos persistentes de FemHeaven: perfil, favoritas e historial.
+//!
+//! Todo vive en `~/FemHeavenData/`:
+//!
+//! ```text
+//! ~/FemHeavenData/
+//! ├── perfil.json      preferencias y nickname
+//! ├── avatar.png       foto de perfil (reencoded)
+//! ├── favoritas/       copias de las imágenes favoritas
+//! ├── favoritas.json   índice de favoritas
+//! ├── descargas/       descargas normales
+//! └── historial.json   últimas búsquedas
+//! ```
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::booru::{Rating, Sort, Source};
+
+/// Número máximo de búsquedas que guarda el historial.
+const HISTORIAL_MAX: usize = 40;
+
+pub fn base_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("FemHeavenData")
+}
+
+pub fn descargas_dir() -> PathBuf {
+    base_dir().join("descargas")
+}
+
+pub fn favoritas_dir() -> PathBuf {
+    base_dir().join("favoritas")
+}
+
+pub fn avatar_path() -> PathBuf {
+    base_dir().join("avatar.png")
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("no pude crear {}", dir.display()))?;
+    }
+    let text = serde_json::to_string_pretty(value).context("serializando json")?;
+    std::fs::write(path, text).with_context(|| format!("no pude escribir {}", path.display()))
+}
+
+/// Preferencias guardadas del perfil.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Perfil {
+    pub nickname: String,
+    /// Ruta absoluta de la foto de perfil (vacío si no hay).
+    pub avatar: String,
+    pub fuente: Source,
+    pub contenido: Rating,
+    pub orden: Sort,
+    pub tag_inicial: String,
+}
+
+impl Default for Perfil {
+    fn default() -> Self {
+        Self {
+            nickname: String::new(),
+            avatar: String::new(),
+            fuente: Source::Danbooru,
+            contenido: Rating::Todo,
+            orden: Sort::Reciente,
+            tag_inicial: "femboy".to_string(),
+        }
+    }
+}
+
+/// Entrada del índice de favoritas: copia en disco + metadatos.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Favorita {
+    pub id: u64,
+    pub fuente: Source,
+    pub tags: String,
+    pub score: i64,
+    pub thumb: String,
+    pub view: String,
+    pub full: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_video: bool,
+    /// Nombre del archivo dentro de `favoritas/` (vacío hasta que termine la descarga).
+    pub archivo: String,
+    /// Marca de tiempo unix (segundos).
+    pub fecha: i64,
+}
+
+impl Perfil {
+    fn save(&self) -> Result<()> {
+        write_json(&base_dir().join("perfil.json"), self)
+    }
+}
+
+/// Casa de datos: carga, guarda y expone las carpetas.
+pub struct Store {
+    pub dir: PathBuf,
+    pub perfil: Perfil,
+    pub favoritas: Vec<Favorita>,
+    pub historial: Vec<String>,
+}
+
+impl Store {
+    pub fn load() -> Self {
+        let dir = base_dir();
+        let _ = std::fs::create_dir_all(dir.join("descargas"));
+        let _ = std::fs::create_dir_all(dir.join("favoritas"));
+
+        let perfil_path = dir.join("perfil.json");
+        let fav_path = dir.join("favoritas.json");
+        let hist_path = dir.join("historial.json");
+
+        let perfil: Perfil = read_json(&perfil_path).unwrap_or_default();
+        let mut favoritas: Vec<Favorita> = read_json(&fav_path).unwrap_or_default();
+        // Entradas cuya descarga no llegó a completarse: fuera.
+        favoritas.retain(|f| !f.archivo.is_empty());
+        let historial: Vec<String> = read_json(&hist_path).unwrap_or_default();
+
+        // Primera ejecución: dejamos los tres archivos ya escritos.
+        if !perfil_path.exists() {
+            let _ = write_json(&perfil_path, &perfil);
+        }
+        if !fav_path.exists() {
+            let _ = write_json(&fav_path, &favoritas);
+        }
+        if !hist_path.exists() {
+            let _ = write_json(&hist_path, &historial);
+        }
+
+        Self {
+            dir,
+            perfil,
+            favoritas,
+            historial,
+        }
+    }
+
+    pub fn save_perfil(&self) {
+        let _ = self.perfil.save();
+    }
+
+    pub fn save_favoritas(&self) {
+        let _ = write_json(&self.dir.join("favoritas.json"), &self.favoritas);
+    }
+
+    pub fn save_historial(&self) {
+        let _ = write_json(&self.dir.join("historial.json"), &self.historial);
+    }
+
+    /// Apunta el perfil a una foto nueva ya guardada en `avatar.png`.
+    pub fn set_avatar(&mut self, path: &Path) {
+        self.perfil.avatar = path.display().to_string();
+        self.save_perfil();
+    }
+
+    pub fn clear_avatar(&mut self) {
+        self.perfil.avatar.clear();
+        let _ = std::fs::remove_file(avatar_path());
+        self.save_perfil();
+    }
+
+    /// ¿Es esta imagen ya una favorita?
+    pub fn find_favorita(&self, fuente: Source, id: u64) -> Option<usize> {
+        self.favoritas
+            .iter()
+            .position(|f| f.fuente == fuente && f.id == id)
+    }
+
+    pub fn add_favorita(&mut self, fav: Favorita) {
+        if self.find_favorita(fav.fuente, fav.id).is_none() {
+            self.favoritas.push(fav);
+            self.save_favoritas();
+        }
+    }
+
+    /// Quita la favorita y borra su archivo. Devuelve el nombre borrado.
+    pub fn remove_favorita(&mut self, fuente: Source, id: u64) -> Option<String> {
+        let pos = self.find_favorita(fuente, id)?;
+        let fav = self.favoritas.remove(pos);
+        if !fav.archivo.is_empty() {
+            let _ = std::fs::remove_file(self.dir.join("favoritas").join(&fav.archivo));
+        }
+        self.save_favoritas();
+        Some(fav.archivo)
+    }
+
+    /// Anota una búsqueda en el historial (sin duplicados, más reciente primero).
+    pub fn push_historial(&mut self, tags: &str) {
+        let tags = tags.trim().to_lowercase();
+        if tags.is_empty() {
+            return;
+        }
+        self.historial.retain(|h| h.to_lowercase() != tags);
+        self.historial.insert(0, tags);
+        self.historial.truncate(HISTORIAL_MAX);
+        self.save_historial();
+    }
+
+    pub fn clear_historial(&mut self) {
+        self.historial.clear();
+        self.save_historial();
+    }
+}
+
+/// Prueba de la capa de datos: perfil, favoritas e historial van y vuelven.
+pub fn selftest() -> Result<()> {
+    let mut store = Store::load();
+
+    // perfil
+    let nick_orig = store.perfil.nickname.clone();
+    store.perfil.nickname = "selftest".to_string();
+    store.save_perfil();
+    anyhow::ensure!(
+        Store::load().perfil.nickname == "selftest",
+        "el nickname no persiste"
+    );
+    store.perfil.nickname = nick_orig;
+    store.save_perfil();
+
+    // favorita (con su archivo inventado)
+    let dir = favoritas_dir();
+    std::fs::create_dir_all(&dir).context("no pude crear favoritas/")?;
+    let dummy = dir.join("selftest_fav.png");
+    std::fs::write(&dummy, b"png").context("no pude escribir el dummy")?;
+    store.add_favorita(Favorita {
+        id: 999_999_999,
+        fuente: Source::Safebooru,
+        tags: "selftest".to_string(),
+        score: 1,
+        thumb: String::new(),
+        view: String::new(),
+        full: String::new(),
+        width: 1,
+        height: 1,
+        is_video: false,
+        archivo: "selftest_fav.png".to_string(),
+        fecha: 0,
+    });
+    let mut again = Store::load();
+    anyhow::ensure!(
+        again
+            .find_favorita(Source::Safebooru, 999_999_999)
+            .is_some(),
+        "la favorita no persiste"
+    );
+    again.remove_favorita(Source::Safebooru, 999_999_999);
+    anyhow::ensure!(!dummy.exists(), "no borró el archivo de la favorita");
+    anyhow::ensure!(
+        Store::load()
+            .find_favorita(Source::Safebooru, 999_999_999)
+            .is_none(),
+        "la favorita no se quitó"
+    );
+
+    // historial (se respeta el que ya tuvieras)
+    let hist_orig = store.historial.clone();
+    store.push_historial("selftest_hist");
+    anyhow::ensure!(
+        Store::load().historial.first().map(String::as_str) == Some("selftest_hist"),
+        "el historial no persiste"
+    );
+    store.historial = hist_orig;
+    store.save_historial();
+
+    println!("datos: perfil, favoritas e historial OK");
+    Ok(())
+}
