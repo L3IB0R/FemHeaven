@@ -129,6 +129,18 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("no pude escribir {}", path.display()))
 }
 
+/// Contadores de uso (estadísticas del perfil).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stats {
+    pub vistas: u64,
+    pub busquedas: u64,
+    pub guardadas: u64,
+    pub exportadas: u64,
+    /// Unix de la primera ejecución (para «desde hace N días»).
+    pub desde: i64,
+}
+
 /// Preferencias guardadas del perfil.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -152,6 +164,14 @@ pub struct Perfil {
     /// Color de acento en hex («#RRGGBB») y fondo de la app.
     pub acento: String,
     pub fondo: String,
+    /// Tamaño de la miniatura en la cuadrícula (px).
+    pub celda: f32,
+    /// Búsqueda avanzada (filtrado en cliente).
+    pub min_score: i64,
+    pub ocultar_videos: bool,
+    pub excluir: String,
+    /// Estadísticas de uso.
+    pub stats: Stats,
 }
 
 impl Default for Perfil {
@@ -170,6 +190,11 @@ impl Default for Perfil {
             export_res: Resolucion::Original,
             acento: "#FF69B4".to_string(),
             fondo: "oscuro".to_string(),
+            celda: 190.0,
+            min_score: 0,
+            ocultar_videos: false,
+            excluir: String::new(),
+            stats: Stats::default(),
         }
     }
 }
@@ -217,11 +242,18 @@ impl Store {
         let fav_path = dir.join("favoritas.json");
         let hist_path = dir.join("historial.json");
 
-        let perfil: Perfil = read_json(&perfil_path).unwrap_or_default();
+        let mut perfil: Perfil = read_json(&perfil_path).unwrap_or_default();
         let mut favoritas: Vec<Favorita> = read_json(&fav_path).unwrap_or_default();
         // Entradas cuya descarga no llegó a completarse: fuera.
         favoritas.retain(|f| !f.archivo.is_empty());
         let historial: Vec<String> = read_json(&hist_path).unwrap_or_default();
+
+        if perfil.stats.desde == 0 {
+            perfil.stats.desde = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+        }
 
         // Primera ejecución: dejamos los tres archivos ya escritos.
         if !perfil_path.exists() {

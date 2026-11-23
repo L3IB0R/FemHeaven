@@ -17,7 +17,6 @@ use crate::data::{self, Favorita, Store};
 use crate::jobs::{self, Msg, SearchJob, ViewJob};
 
 const DEFAULT_ACCENT: Color32 = Color32::from_rgb(255, 105, 180);
-const CELL: f32 = 190.0;
 const GAP: f32 = 8.0;
 const MAX_THUMBS: usize = 320;
 
@@ -354,7 +353,34 @@ impl FemApp {
     fn user_search(&mut self, page: usize) {
         let tags = self.tags.trim().to_string();
         self.store.push_historial(&tags);
+        self.store.perfil.stats.busquedas += 1;
+        self.store.save_perfil();
         self.start_search(page);
+    }
+
+    /// Búsqueda avanzada aplicada en cliente a los resultados.
+    fn filtrar_avanzada(&self, posts: Vec<Post>) -> Vec<Post> {
+        let p = &self.store.perfil;
+        let excluir: Vec<&str> = p.excluir.split_whitespace().collect();
+        if p.min_score <= 0 && excluir.is_empty() && !p.ocultar_videos {
+            return posts;
+        }
+        posts
+            .into_iter()
+            .filter(|post| {
+                if post.score < p.min_score {
+                    return false;
+                }
+                if p.ocultar_videos && post.is_video {
+                    return false;
+                }
+                if !excluir.is_empty() && post.tags.split_whitespace().any(|t| excluir.contains(&t))
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
     }
 
     fn start_search(&mut self, page: usize) {
@@ -394,6 +420,7 @@ impl FemApp {
             match msg {
                 Msg::Posts { gen_id, posts } if gen_id == self.feed_gen => {
                     self.busy = false;
+                    let posts = self.filtrar_avanzada(posts);
                     let n = posts.len();
                     self.feed_posts = posts;
                     self.status = if n == 0 {
@@ -405,6 +432,7 @@ impl FemApp {
                 }
                 Msg::Posts { gen_id, posts } if gen_id == self.gen_id => {
                     self.busy = false;
+                    let posts = self.filtrar_avanzada(posts);
                     let n = posts.len();
                     if debug {
                         eprintln!("[fh] posts: {n} (página {})", self.page + 1);
@@ -455,6 +483,8 @@ impl FemApp {
                     if debug {
                         eprintln!("[fh] guardada: {path}");
                     }
+                    self.store.perfil.stats.guardadas += 1;
+                    self.store.save_perfil();
                     self.status = path;
                 }
                 Msg::Fail { gen_id, msg } if gen_id == self.gen_id || gen_id == self.feed_gen => {
@@ -499,6 +529,10 @@ impl FemApp {
                     self.status = format!("vídeo #{id} — pulsa ▶ para reproducir");
                 }
                 Msg::Export { msg } => {
+                    if msg.starts_with("exportada: ") {
+                        self.store.perfil.stats.exportadas += 1;
+                        self.store.save_perfil();
+                    }
                     self.status = msg;
                 }
                 Msg::Suggest { seq, items } if seq == self.suggest_seq => {
@@ -741,6 +775,8 @@ impl FemApp {
             return;
         };
         self.full_id = Some(p.id);
+        self.store.perfil.stats.vistas += 1;
+        self.store.save_perfil();
         if p.is_video {
             // Vista previa: primer fotograma vía ffmpeg; el botón «reproducir»
             // lanza mpv con sonido sobre el archivo original.
@@ -941,7 +977,11 @@ impl FemApp {
             && let Some(bytes) = self.full_bytes.clone()
         {
             match jobs::write_picture(&bytes, &base) {
-                Ok(msg) => self.status = msg,
+                Ok(msg) => {
+                    self.store.perfil.stats.guardadas += 1;
+                    self.store.save_perfil();
+                    self.status = msg;
+                }
                 Err(e) => self.status = format!("error al guardar: {e:#}"),
             }
             return;
@@ -1111,6 +1151,35 @@ impl FemApp {
                 self.user_search(0);
             }
 
+            // Búsqueda avanzada (filtrado en cliente).
+            ui.menu_button("⚙", |ui| {
+                ui.label(RichText::new("búsqueda avanzada").strong());
+                let ms = ui.add(
+                    egui::Slider::new(&mut self.store.perfil.min_score, 0..=500)
+                        .text("puntaje mínimo"),
+                );
+                if ms.changed() {
+                    self.store.save_perfil();
+                }
+                let ov = ui.checkbox(&mut self.store.perfil.ocultar_videos, "ocultar vídeos");
+                if ov.changed() {
+                    self.store.save_perfil();
+                }
+                let ex = ui.add(
+                    egui::TextEdit::singleline(&mut self.store.perfil.excluir)
+                        .hint_text("excluir tags: trap milf …")
+                        .desired_width(200.0),
+                );
+                if ex.changed() {
+                    self.store.save_perfil();
+                }
+                ui.label(RichText::new("se aplica en tu equipo tras buscar").weak());
+                if ui.button("buscar otra vez").clicked() {
+                    ui.close();
+                    self.user_search(0);
+                }
+            });
+
             if ui.button("<").clicked() && self.page > 0 {
                 self.user_search(self.page - 1);
             }
@@ -1241,6 +1310,7 @@ impl FemApp {
             }
         }
         let count = self.active_len();
+        let cell = self.store.perfil.celda.clamp(110.0, 320.0);
         if count == 0 {
             let text = if self.tab == Tab::Feed {
                 if self.busy {
@@ -1272,7 +1342,7 @@ impl FemApp {
             return;
         }
 
-        let cols = (((ui.available_width() + GAP) / (CELL + GAP)) as usize).max(1);
+        let cols = (((ui.available_width() + GAP) / (cell + GAP)) as usize).max(1);
         let mut opened: Option<usize> = None;
         let mut saved: Option<usize> = None;
         let mut fav: Option<usize> = None;
@@ -1319,7 +1389,7 @@ impl FemApp {
                         let end = (start + cols).min(count);
                         for idx in start..end {
                             let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(CELL, CELL), Sense::click());
+                                ui.allocate_exact_size(Vec2::new(cell, cell), Sense::click());
                             let p = &self.active_list()[idx];
                             let is_fav =
                                 self.store.find_favorita(p.fuente, p.id).is_some();
@@ -1968,6 +2038,53 @@ impl FemApp {
                     }
                 });
 
+                // tema y ajustes
+                ui.add_space(16.0);
+                ui.label(RichText::new("Tema y ajustes").strong().size(16.0));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Slider::new(&mut self.store.perfil.celda, 110.0..=320.0)
+                        .text("tamaño de miniatura"),
+                )
+                .changed()
+                .then(|| self.store.save_perfil());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("color:");
+                    for (name, hex) in COLORES {
+                        let sel = self.store.perfil.acento.eq_ignore_ascii_case(hex);
+                        let col = parse_hex(hex);
+                        let btn = ui.add(
+                            egui::Button::new(RichText::new(name).color(Color32::WHITE))
+                                .fill(col)
+                                .min_size(Vec2::new(74.0, 30.0))
+                                .selected(sel),
+                        );
+                        if btn.clicked() {
+                            self.store.perfil.acento = hex.to_string();
+                            self.accent = col;
+                            apply_theme(&self.ctx, self.accent, self.bg);
+                            self.store.save_perfil();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("fondo:");
+                    for fondo in ["oscuro", "medianoche", "negro"] {
+                        let sel = self.store.perfil.fondo == fondo;
+                        if ui.selectable_label(sel, fondo).clicked() {
+                            self.store.perfil.fondo = fondo.to_string();
+                            self.bg = bg_of(fondo);
+                            apply_theme(&self.ctx, self.accent, self.bg);
+                            self.store.save_perfil();
+                        }
+                    }
+                    if ui.button("repetir la bienvenida").clicked() {
+                        self.ob_step = 0;
+                        self.ob_tags = self.store.perfil.gustos.clone();
+                        self.fase = Fase::Bienvenida;
+                    }
+                });
+
                 // feed personalizado
                 ui.add_space(16.0);
                 ui.label(RichText::new("Tu feed").strong().size(16.0));
@@ -2175,6 +2292,36 @@ impl FemApp {
                         self.set_tab(Tab::Galeria);
                         self.user_search(0);
                     }
+                }
+
+                // estadísticas
+                ui.add_space(16.0);
+                ui.label(RichText::new("Estadísticas").strong().size(16.0));
+                ui.add_space(4.0);
+                {
+                    let st = &self.store.perfil.stats;
+                    let favs = self.store.favoritas.len();
+                    let dias = if st.desde > 0 {
+                        let ahora = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        format!("hace {} días", ((ahora - st.desde) / 86_400).max(0))
+                    } else {
+                        "hoy".to_string()
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(" vistas: {}", st.vistas));
+                        ui.separator();
+                        ui.label(format!(" búsquedas: {}", st.busquedas));
+                        ui.separator();
+                        ui.label(format!(" guardadas: {}", st.guardadas));
+                        ui.separator();
+                        ui.label(format!(" exportadas: {}", st.exportadas));
+                        ui.separator();
+                        ui.label(format!(" favoritas: {favs}"));
+                    });
+                    ui.label(RichText::new(format!("FemHeaven contigo desde {dias}")).weak());
                 }
 
                 // datos
