@@ -149,6 +149,9 @@ pub struct Perfil {
     /// Ajustes de exportación de favoritas (solo dentro del perfil).
     pub export_ratio: Ratio,
     pub export_res: Resolucion,
+    /// Color de acento en hex («#RRGGBB») y fondo de la app.
+    pub acento: String,
+    pub fondo: String,
 }
 
 impl Default for Perfil {
@@ -165,6 +168,8 @@ impl Default for Perfil {
             bienvenida_hecha: false,
             export_ratio: Ratio::Original,
             export_res: Resolucion::Original,
+            acento: "#FF69B4".to_string(),
+            fondo: "oscuro".to_string(),
         }
     }
 }
