@@ -22,6 +22,8 @@ pub enum SearchJob {
         rating: Rating,
         sort: Sort,
     },
+    /// Autocompletado de tags (Danbooru) con número de posts.
+    Suggest { seq: u64, text: String },
 }
 
 pub enum ViewJob {
@@ -82,6 +84,11 @@ pub enum Msg {
     /// zenity devolvió una ruta elegida por la usuaria.
     Avatar {
         path: String,
+    },
+    /// Sugerencias de autocompletado para la barra de búsqueda.
+    Suggest {
+        seq: u64,
+        items: Vec<(String, i64)>,
     },
 }
 
@@ -187,38 +194,89 @@ pub fn spawn_search_thread(
 ) {
     std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
-            let SearchJob::Fetch {
-                gen_id,
-                source,
-                tags,
-                page,
-                rating,
-                sort,
-            } = job;
-            match booru::fetch(&agent, source, &tags, page, rating, sort) {
-                Ok(posts) => {
-                    let thumbs: Vec<(u64, String)> = posts
-                        .iter()
-                        .filter(|p| !p.thumb.is_empty())
-                        .map(|p| (p.id, p.thumb.clone()))
-                        .collect();
-                    let _ = tx.send(Msg::Posts { gen_id, posts });
-                    let (ctx2, tx2, agent2, live2) =
-                        (ctx.clone(), tx.clone(), agent.clone(), live_gen.clone());
-                    std::thread::spawn(move || {
-                        thumb_batch(ctx2, agent2, live2, tx2, gen_id, thumbs)
-                    });
+            match job {
+                SearchJob::Suggest { seq, text } => {
+                    let items = suggest(&agent, &text).unwrap_or_default();
+                    let _ = tx.send(Msg::Suggest { seq, items });
+                    ctx.request_repaint();
+                    continue;
                 }
-                Err(e) => {
-                    let _ = tx.send(Msg::Fail {
-                        gen_id,
-                        msg: format!("{e:#}"),
-                    });
-                }
+                SearchJob::Fetch {
+                    gen_id,
+                    source,
+                    tags,
+                    page,
+                    rating,
+                    sort,
+                } => match booru::fetch(&agent, source, &tags, page, rating, sort) {
+                    Ok(posts) => {
+                        let thumbs: Vec<(u64, String)> = posts
+                            .iter()
+                            .filter(|p| !p.thumb.is_empty())
+                            .map(|p| (p.id, p.thumb.clone()))
+                            .collect();
+                        let _ = tx.send(Msg::Posts { gen_id, posts });
+                        let (ctx2, tx2, agent2, live2) =
+                            (ctx.clone(), tx.clone(), agent.clone(), live_gen.clone());
+                        std::thread::spawn(move || {
+                            thumb_batch(ctx2, agent2, live2, tx2, gen_id, thumbs)
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::Fail {
+                            gen_id,
+                            msg: format!("{e:#}"),
+                        });
+                    }
+                },
             }
             ctx.request_repaint();
         }
     });
+}
+
+/// Codificación mínima para la consulta del autocompletado.
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*' | '.') {
+            out.push(c);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).as_bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// Autocompletado de tags vía Danbooru: nombre + número de posts.
+fn suggest(agent: &ureq::Agent, text: &str) -> Result<Vec<(String, i64)>> {
+    let url = format!(
+        "https://danbooru.donmai.us/tags.json?search[name_matches]={}*&limit=8",
+        url_encode(&text.trim().to_lowercase())
+    );
+    let v: serde_json::Value = agent
+        .get(&url)
+        .set("User-Agent", UA)
+        .call()
+        .context("autocomplete en Danbooru")?
+        .into_json()?;
+    let arr = v.as_array().context("respuesta rara de Danbooru")?;
+    let mut out: Vec<(String, i64)> = arr
+        .iter()
+        .filter_map(|t| {
+            let name = t.get("name")?.as_str()?.to_string();
+            let count = t
+                .get("post_count")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            Some((name, count))
+        })
+        .collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.1));
+    Ok(out)
 }
 
 /// Descarga un lote de miniaturas en paralelo. Se detiene si `live_gen`

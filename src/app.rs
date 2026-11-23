@@ -67,6 +67,15 @@ pub struct FemApp {
     focus: usize,
     focus_scroll: bool,
 
+    /// Enter ya gastado este frame por un campo de texto (evita que la
+    /// cuadrícula lo interprete como «abrir la primera imagen»).
+    enter_consumed: bool,
+    /// Número escrito en «ir a página».
+    page_jump: String,
+    /// Autocompletado del cuadro de búsqueda.
+    suggestions: Vec<(String, i64)>,
+    suggest_seq: u64,
+
     view_idx: Option<usize>,
     zoom: f32,
     pan: Vec2,
@@ -159,6 +168,10 @@ impl FemApp {
             fav_posts: Vec::new(),
             focus: 0,
             focus_scroll: false,
+            enter_consumed: false,
+            page_jump: String::new(),
+            suggestions: Vec::new(),
+            suggest_seq: 0,
             view_idx: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -318,6 +331,9 @@ impl FemApp {
                     Ok(()) => self.status = "foto de perfil guardada".into(),
                     Err(e) => self.status = format!("avatar: {e:#}"),
                 },
+                Msg::Suggest { seq, items } if seq == self.suggest_seq => {
+                    self.suggestions = items;
+                }
                 _ => {} // mensajes de generaciones antiguas
             }
         }
@@ -689,6 +705,7 @@ impl FemApp {
         if self.tab != Tab::Galeria {
             return;
         }
+        let mut te_has_focus = false;
         ui.horizontal_wrapped(|ui| {
             ui.add_space(6.0);
 
@@ -747,10 +764,36 @@ impl FemApp {
                     .hint_text("femboy · anime · …")
                     .desired_width(240.0),
             );
-            if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            if enter && (te.has_focus() || te.lost_focus()) {
+                // Enter en el cuadro: busca lo escrito (y lo gasta para que
+                // la cuadrícula no lo tome como «abrir la primera imagen»).
+                self.enter_consumed = true;
+                self.suggestions.clear();
                 self.user_search(0);
+            } else if te.has_focus() && te.changed() {
+                let last = self
+                    .tags
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or_default()
+                    .to_string();
+                if last.chars().count() >= 2 {
+                    self.suggest_seq = self.suggest_seq.wrapping_add(1);
+                    let _ = self.tx_search.send(SearchJob::Suggest {
+                        seq: self.suggest_seq,
+                        text: last,
+                    });
+                } else {
+                    self.suggestions.clear();
+                }
             }
+            if !te.has_focus() && te.lost_focus() {
+                self.suggestions.clear();
+            }
+            te_has_focus = te.has_focus();
             if ui.button("Buscar").clicked() {
+                self.suggestions.clear();
                 self.user_search(0);
             }
 
@@ -781,6 +824,23 @@ impl FemApp {
             }
             ui.label(format!("pág {}", self.page + 1));
 
+            // Salto directo a una página concreta.
+            ui.label("ir a:");
+            let pj = ui.add(
+                egui::TextEdit::singleline(&mut self.page_jump)
+                    .hint_text("nº")
+                    .desired_width(44.0),
+            );
+            if enter && (pj.has_focus() || pj.lost_focus()) {
+                self.enter_consumed = true;
+                if let Ok(n) = self.page_jump.trim().parse::<usize>()
+                    && n >= 1
+                {
+                    self.user_search(n - 1);
+                }
+                self.page_jump.clear();
+            }
+
             if self.busy {
                 ui.add(egui::Spinner::new());
             }
@@ -788,6 +848,58 @@ impl FemApp {
                 self.close_viewer();
             }
         });
+
+        // Autocompletado: sugerencias mientras escribes en el cuadro.
+        if !self.suggestions.is_empty() && te_has_focus {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new("sugerencias:").weak());
+                for (name, count) in self.suggestions.clone() {
+                    if ui.button(format!("{name} ({count})")).clicked() {
+                        let mut parts: Vec<String> =
+                            self.tags.split_whitespace().map(String::from).collect();
+                        if let Some(last) = parts.last_mut() {
+                            *last = name.clone();
+                        } else {
+                            parts.push(name.clone());
+                        }
+                        self.tags = parts.join(" ");
+                        self.suggestions.clear();
+                        self.user_search(0);
+                    }
+                }
+            });
+        }
+
+        // Chips de los tags activos: quítalos con la ×.
+        let tokens: Vec<String> = self.tags.split_whitespace().map(String::from).collect();
+        if !tokens.is_empty() {
+            let mut remove: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new("tags:").weak());
+                for (i, t) in tokens.iter().enumerate() {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(48, 32, 48))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(t).small().color(ACCENT));
+                                if ui.small_button("×").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+                }
+            });
+            if let Some(i) = remove {
+                let mut parts = tokens;
+                parts.remove(i);
+                self.tags = parts.join(" ");
+                self.user_search(0);
+            }
+        }
     }
 
     // ---------- barra inferior ----------
@@ -803,7 +915,7 @@ impl FemApp {
                 } else if self.tab == Tab::Perfil {
                     "todo se guarda solo en ~/FemHeavenData"
                 } else {
-                    "flechas mover · Enter abrir · F favorita · clic der guardar · destino ~/FemHeavenData"
+                    "flechas mover · Enter abrir · PgUp/PgDn páginas · F favorita · clic der guardar"
                 };
                 ui.label(RichText::new(hint).weak());
             });
@@ -813,6 +925,17 @@ impl FemApp {
     // ---------- cuadrícula ----------
 
     fn draw_grid(&mut self, ui: &mut egui::Ui) {
+        // Paginación con teclado (también con la cuadrícula vacía).
+        let mut page_next = false;
+        let mut page_prev = false;
+        if !self.enter_consumed && !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(Key::PageDown)) {
+                page_next = true;
+            }
+            if ui.input(|i| i.key_pressed(Key::PageUp)) {
+                page_prev = true;
+            }
+        }
         let count = self.active_len();
         if count == 0 {
             let text = if self.tab == Tab::Favoritas {
@@ -831,6 +954,11 @@ impl FemApp {
                 Color32::GRAY,
             );
             ui.allocate_rect(rect, Sense::hover());
+            if page_next {
+                self.user_search(self.page + 1);
+            } else if page_prev && self.page > 0 {
+                self.user_search(self.page - 1);
+            }
             return;
         }
 
@@ -840,7 +968,7 @@ impl FemApp {
         let mut fav: Option<usize> = None;
 
         // Navegación con teclado (si no se está escribiendo en un campo).
-        if !ui.ctx().egui_wants_keyboard_input() {
+        if !self.enter_consumed && !ui.ctx().egui_wants_keyboard_input() {
             let mut focus = self.focus;
             if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
                 focus = (focus + 1).min(count - 1);
@@ -928,6 +1056,11 @@ impl FemApp {
         }
         if let Some(i) = fav {
             self.toggle_fav(i);
+        }
+        if page_next {
+            self.user_search(self.page + 1);
+        } else if page_prev && self.page > 0 {
+            self.user_search(self.page - 1);
         }
     }
 
@@ -1348,6 +1481,7 @@ fn paint_cell(
 
 impl eframe::App for FemApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.enter_consumed = false;
         self.drain();
         if self.busy || self.full_loading {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
