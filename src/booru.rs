@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const UA: &str = "FemHeaven/0.2 (personal gallery)";
+pub const UA: &str = "FemHeaven/0.3 (personal gallery)";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub enum Source {

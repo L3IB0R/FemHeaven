@@ -1,4 +1,5 @@
-//! FemHeaven — galería de imágenes (boorus) con visor integrado.
+//! FemHeaven — galería de imágenes (boorus) con visor integrado, feed
+//! personalizado, favoritas con colecciones y exportación.
 //!
 //! Uso:
 //!   femheaven                → arranca con tu tag de perfil (o «femboy»)
