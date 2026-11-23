@@ -24,6 +24,7 @@ const MAX_THUMBS: usize = 320;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Galeria,
+    Feed,
     Favoritas,
     Perfil,
 }
@@ -32,6 +33,7 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Tab::Galeria => "Galería",
+            Tab::Feed => "Feed",
             Tab::Favoritas => "Favoritas",
             Tab::Perfil => "Perfil",
         }
@@ -63,6 +65,12 @@ pub struct FemApp {
     busy: bool,
     thumbs: HashMap<u64, Tex>,
     fav_posts: Vec<Post>,
+    /// Generación y resultados del feed personalizado.
+    feed_gen: u64,
+    feed_posts: Vec<Post>,
+    /// Borradores para añadir tags al feed desde el perfil.
+    nuevo_gusto: String,
+    nuevo_artista: String,
 
     focus: usize,
     focus_scroll: bool,
@@ -166,6 +174,10 @@ impl FemApp {
             busy: false,
             thumbs: HashMap::new(),
             fav_posts: Vec::new(),
+            feed_gen: 0,
+            feed_posts: Vec::new(),
+            nuevo_gusto: String::new(),
+            nuevo_artista: String::new(),
             focus: 0,
             focus_scroll: false,
             enter_consumed: false,
@@ -203,8 +215,55 @@ impl FemApp {
         self.close_viewer();
         self.focus = 0;
         self.focus_scroll = true;
-        if tab == Tab::Favoritas {
-            self.ensure_fav_thumbs();
+        match tab {
+            Tab::Favoritas => self.ensure_fav_thumbs(),
+            Tab::Feed => self.start_feed(),
+            _ => {}
+        }
+    }
+
+    // ---------- feed ----------
+
+    /// Carga el feed personalizado: gustos + artistas, mezclados en ronda.
+    fn start_feed(&mut self) {
+        let mut tags: Vec<String> = self
+            .store
+            .perfil
+            .gustos
+            .iter()
+            .chain(self.store.perfil.artistas.iter())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        tags.dedup();
+        if tags.is_empty() {
+            self.feed_posts.clear();
+            self.busy = false;
+            self.status = "tu feed está vacío — añade categorías en Perfil → Tu feed".into();
+            return;
+        }
+        self.feed_gen = self.live_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.busy = true;
+        self.close_viewer();
+        self.status = format!("cargando tu feed: {} …", tags.join(" + "));
+        let job = SearchJob::Feed {
+            gen_id: self.feed_gen,
+            source: self.store.perfil.fuente,
+            tags,
+            page: 0,
+            rating: self.store.perfil.contenido,
+            sort: self.store.perfil.orden,
+        };
+        if self.tx_search.send(job).is_err() {
+            self.status = "el hilo de búsqueda ha muerto".into();
+        }
+    }
+
+    /// Editar el feed desde el perfil y recargar si estaba visible.
+    fn feed_edited(&mut self) {
+        self.store.save_perfil();
+        if self.tab == Tab::Feed {
+            self.start_feed();
         }
     }
 
@@ -252,6 +311,17 @@ impl FemApp {
         let debug = std::env::var_os("FH_DEBUG").is_some();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Msg::Posts { gen_id, posts } if gen_id == self.feed_gen => {
+                    self.busy = false;
+                    let n = posts.len();
+                    self.feed_posts = posts;
+                    self.status = if n == 0 {
+                        "el feed no tiene resultados — prueba otros gustos".into()
+                    } else {
+                        format!("feed: {n} resultados mezclados")
+                    };
+                    self.evict_thumbs();
+                }
                 Msg::Posts { gen_id, posts } if gen_id == self.gen_id => {
                     self.busy = false;
                     let n = posts.len();
@@ -267,7 +337,9 @@ impl FemApp {
                     self.evict_thumbs();
                 }
                 Msg::Thumb { gen_id, id, image }
-                    if gen_id == self.gen_id || gen_id == self.thumb_gen =>
+                    if gen_id == self.gen_id
+                        || gen_id == self.thumb_gen
+                        || gen_id == self.feed_gen =>
                 {
                     if debug {
                         eprintln!("[fh] miniatura #{id} lista");
@@ -304,7 +376,7 @@ impl FemApp {
                     }
                     self.status = path;
                 }
-                Msg::Fail { gen_id, msg } if gen_id == self.gen_id => {
+                Msg::Fail { gen_id, msg } if gen_id == self.gen_id || gen_id == self.feed_gen => {
                     eprintln!("[fh] error: {msg}");
                     self.status = format!("error: {msg}");
                     self.busy = false;
@@ -362,6 +434,7 @@ impl FemApp {
             .iter()
             .map(|p| p.id)
             .chain(self.fav_posts.iter().map(|p| p.id))
+            .chain(self.feed_posts.iter().map(|p| p.id))
             .chain(self.full_id)
             .collect();
         self.thumbs.retain(|id, _| keep.contains(id));
@@ -370,10 +443,10 @@ impl FemApp {
     // ---------- favoritas ----------
 
     fn active_list(&self) -> &[Post] {
-        if self.tab == Tab::Favoritas {
-            &self.fav_posts
-        } else {
-            &self.posts
+        match self.tab {
+            Tab::Favoritas => &self.fav_posts,
+            Tab::Feed => &self.feed_posts,
+            _ => &self.posts,
         }
     }
 
@@ -742,7 +815,7 @@ impl FemApp {
             ui.separator();
 
             let mut pending: Option<Tab> = None;
-            for t in [Tab::Galeria, Tab::Favoritas, Tab::Perfil] {
+            for t in [Tab::Galeria, Tab::Feed, Tab::Favoritas, Tab::Perfil] {
                 if ui.selectable_label(self.tab == t, t.label()).clicked() {
                     pending = Some(t);
                 }
@@ -1002,7 +1075,13 @@ impl FemApp {
         }
         let count = self.active_len();
         if count == 0 {
-            let text = if self.tab == Tab::Favoritas {
+            let text = if self.tab == Tab::Feed {
+                if self.busy {
+                    "cargando tu feed…"
+                } else {
+                    "tu feed está vacío — añade categorías en Perfil → Tu feed"
+                }
+            } else if self.tab == Tab::Favoritas {
                 "aún no tienes favoritas — pulsa F sobre cualquier imagen"
             } else if self.busy {
                 "buscando…"
@@ -1439,6 +1518,114 @@ impl FemApp {
                     );
                     if te.changed() {
                         self.store.save_perfil();
+                    }
+                });
+
+                // feed personalizado
+                ui.add_space(16.0);
+                ui.label(RichText::new("Tu feed").strong().size(16.0));
+                ui.label(
+                    RichText::new(
+                        "mezcla lo que te gusta para la pestaña Feed — nada de esto limita \
+                         lo que puedes buscar en Galería",
+                    )
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new("categorías").strong());
+                let mut remove: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (i, g) in self.store.perfil.gustos.iter().enumerate() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(48, 32, 48))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(g).small().color(ACCENT));
+                                    if ui.small_button("×").clicked() {
+                                        remove = Some(i);
+                                    }
+                                });
+                            });
+                    }
+                });
+                if let Some(i) = remove {
+                    self.store.perfil.gustos.remove(i);
+                    self.feed_edited();
+                }
+                ui.horizontal(|ui| {
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut self.nuevo_gusto)
+                            .hint_text("hentai, futanari, yaoi…")
+                            .desired_width(200.0),
+                    );
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (ui.button("añadir categoría").clicked() || enter)
+                        && !self.nuevo_gusto.trim().is_empty()
+                    {
+                        let g = self.nuevo_gusto.trim().to_lowercase();
+                        if !self.store.perfil.gustos.contains(&g) {
+                            self.store.perfil.gustos.push(g);
+                        }
+                        self.nuevo_gusto.clear();
+                        self.feed_edited();
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("artistas que te encantan").strong());
+                let mut remove_art: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (i, a) in self.store.perfil.artistas.iter().enumerate() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(48, 32, 48))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(a).small().color(ACCENT));
+                                    if ui.small_button("×").clicked() {
+                                        remove_art = Some(i);
+                                    }
+                                });
+                            });
+                    }
+                });
+                if let Some(i) = remove_art {
+                    self.store.perfil.artistas.remove(i);
+                    self.feed_edited();
+                }
+                ui.horizontal(|ui| {
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut self.nuevo_artista)
+                            .hint_text("ej. tokifuji")
+                            .desired_width(200.0),
+                    );
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (ui.button("añadir artista").clicked() || enter)
+                        && !self.nuevo_artista.trim().is_empty()
+                    {
+                        let a = self.nuevo_artista.trim().to_lowercase();
+                        if !self.store.perfil.artistas.contains(&a) {
+                            self.store.perfil.artistas.push(a);
+                        }
+                        self.nuevo_artista.clear();
+                        self.feed_edited();
+                    }
+                    if !self.store.perfil.artistas.iter().any(|a| a == "tokifuji")
+                        && ui.small_button("＋ tokifuji").clicked()
+                    {
+                        self.store.perfil.artistas.push("tokifuji".into());
+                        self.feed_edited();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("recargar feed").clicked() && self.tab == Tab::Feed {
+                        self.start_feed();
+                    }
+                    if self.tab == Tab::Feed && ui.button("ver feed").clicked() {
+                        self.start_feed();
                     }
                 });
 

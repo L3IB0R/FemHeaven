@@ -63,6 +63,12 @@ pub struct Perfil {
     pub contenido: Rating,
     pub orden: Sort,
     pub tag_inicial: String,
+    /// Categorías/tags que alimentan el feed personalizado.
+    pub gustos: Vec<String>,
+    /// Artistas favoritos que entran siempre en el feed (ej. tokifuji).
+    pub artistas: Vec<String>,
+    /// La bienvenida (onboarding) ya se mostró una vez.
+    pub bienvenida_hecha: bool,
 }
 
 impl Default for Perfil {
@@ -74,6 +80,9 @@ impl Default for Perfil {
             contenido: Rating::Todo,
             orden: Sort::Reciente,
             tag_inicial: "femboy".to_string(),
+            gustos: vec!["femboy".to_string()],
+            artistas: Vec::new(),
+            bienvenida_hecha: false,
         }
     }
 }
@@ -273,6 +282,17 @@ pub fn selftest() -> Result<()> {
     store.historial = hist_orig;
     store.save_historial();
 
-    println!("datos: perfil, favoritas e historial OK");
+    // gustos del feed (se respeta lo que ya tuvieras)
+    let gustos_orig = store.perfil.gustos.clone();
+    store.perfil.gustos = vec!["selftest_gusto".to_string()];
+    store.save_perfil();
+    anyhow::ensure!(
+        Store::load().perfil.gustos == vec!["selftest_gusto".to_string()],
+        "los gustos no persisten"
+    );
+    store.perfil.gustos = gustos_orig;
+    store.save_perfil();
+
+    println!("datos: perfil, favoritas, historial y gustos OK");
     Ok(())
 }

@@ -24,6 +24,15 @@ pub enum SearchJob {
     },
     /// Autocompletado de tags (Danbooru) con número de posts.
     Suggest { seq: u64, text: String },
+    /// Feed personalizado: mezcla redonda de varios tags de la misma fuente.
+    Feed {
+        gen_id: u64,
+        source: Source,
+        tags: Vec<String>,
+        page: usize,
+        rating: Rating,
+        sort: Sort,
+    },
 }
 
 pub enum ViewJob {
@@ -219,6 +228,64 @@ pub fn spawn_search_thread(
                     let _ = tx.send(Msg::Suggest { seq, items });
                     ctx.request_repaint();
                     continue;
+                }
+                SearchJob::Feed {
+                    gen_id,
+                    source,
+                    tags,
+                    page,
+                    rating,
+                    sort,
+                } => {
+                    // Cada tag en su balde; luego se mezclan en ronda.
+                    let mut buckets: Vec<Vec<Post>> = Vec::new();
+                    let mut first_err: Option<String> = None;
+                    for t in &tags {
+                        match booru::fetch(&agent, source, t, page, rating, sort) {
+                            Ok(p) => buckets.push(p),
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(format!("{t}: {e:#}"));
+                                }
+                            }
+                        }
+                    }
+                    if buckets.is_empty() {
+                        let _ = tx.send(Msg::Fail {
+                            gen_id,
+                            msg: first_err.unwrap_or_else(|| "el feed no tiene tags".into()),
+                        });
+                        ctx.request_repaint();
+                        continue;
+                    }
+                    let mut iters: Vec<std::vec::IntoIter<Post>> =
+                        buckets.into_iter().map(Vec::into_iter).collect();
+                    let mut posts: Vec<Post> = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    let mut done = false;
+                    while !done {
+                        done = true;
+                        for it in &mut iters {
+                            if let Some(p) = it.next() {
+                                done = false;
+                                if seen.insert((p.fuente, p.id)) {
+                                    posts.push(p);
+                                }
+                            }
+                        }
+                    }
+                    let thumbs: Vec<(u64, String)> = posts
+                        .iter()
+                        .filter(|p| !p.thumb.is_empty())
+                        .map(|p| (p.id, p.thumb.clone()))
+                        .collect();
+                    let _ = tx.send(Msg::Posts { gen_id, posts });
+                    let (ctx2, tx2, agent2, live2) =
+                        (ctx.clone(), tx.clone(), agent.clone(), live_gen.clone());
+                    std::thread::spawn(move || {
+                        thumb_batch(ctx2, agent2, live2, tx2, gen_id, thumbs)
+                    });
+                    ctx.request_repaint();
                 }
                 SearchJob::Fetch {
                     gen_id,

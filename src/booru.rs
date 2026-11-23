@@ -12,7 +12,7 @@ use serde_json::Value;
 
 pub const UA: &str = "FemHeaven/0.2 (personal gallery)";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub enum Source {
     Safebooru,
     Xbooru,
