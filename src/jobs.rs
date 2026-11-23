@@ -44,6 +44,12 @@ pub enum ViewJob {
         url: String,
         base: String,
     },
+    /// Extrae el primer fotograma de un vídeo con ffmpeg (vista previa).
+    VideoFrame {
+        gen_id: u64,
+        id: u64,
+        url: String,
+    },
 }
 
 pub enum Msg {
@@ -84,6 +90,12 @@ pub enum Msg {
     /// zenity devolvió una ruta elegida por la usuaria.
     Avatar {
         path: String,
+    },
+    /// Fotograma extraído de un vídeo para la vista previa del visor.
+    Frame {
+        gen_id: u64,
+        id: u64,
+        image: image::RgbaImage,
     },
     /// Sugerencias de autocompletado para la barra de búsqueda.
     Suggest {
@@ -153,6 +165,13 @@ pub fn decode_capped(bytes: &[u8], max: u32) -> Result<image::RgbaImage> {
 }
 
 pub fn guess_ext(bytes: &[u8]) -> &'static str {
+    // mp4: «ftyp» en los bytes 4..8 · webm/matroska: cabecera EBML.
+    if bytes.len() > 8 && &bytes[4..8] == b"ftyp" {
+        return "mp4";
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return "webm";
+    }
     match image::guess_format(bytes) {
         Ok(f) => match f {
             image::ImageFormat::Jpeg => "jpg",
@@ -328,76 +347,119 @@ pub fn spawn_view_thread(
 ) {
     std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
-            // Las favoritas no dependen de la generación de búsqueda.
-            if let ViewJob::Fav {
-                id,
-                fuente,
-                url,
-                base,
-            } = job
-            {
-                let res = fetch_bytes(&agent, &url, true)
-                    .and_then(|b| write_into(&data::favoritas_dir(), &b, &base));
-                match res {
-                    Ok(path) => {
-                        let archivo = path
-                            .file_name()
-                            .map(|f| f.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let _ = tx.send(Msg::FavSaved {
-                            id,
-                            fuente,
-                            archivo,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Msg::FavFail {
-                            id,
-                            fuente,
-                            msg: format!("{e:#}"),
-                        });
-                    }
-                }
-                ctx.request_repaint();
-                continue;
-            }
-            let (gen_id, res): (u64, Result<Msg>) = match job {
-                ViewJob::View { gen_id, id, url } => (
-                    gen_id,
-                    fetch_bytes(&agent, &url, true)
-                        .and_then(|b| {
-                            let img = decode_capped(&b, 4096)?;
-                            Ok(Msg::Full {
-                                gen_id,
+            match job {
+                // Las favoritas no dependen de la generación de búsqueda.
+                ViewJob::Fav {
+                    id,
+                    fuente,
+                    url,
+                    base,
+                } => {
+                    let res = fetch_bytes(&agent, &url, true)
+                        .and_then(|b| write_into(&data::favoritas_dir(), &b, &base));
+                    match res {
+                        Ok(path) => {
+                            let archivo = path
+                                .file_name()
+                                .map(|f| f.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let _ = tx.send(Msg::FavSaved {
                                 id,
-                                image: img,
-                                bytes: b,
-                            })
-                        })
-                        .with_context(|| format!("al cargar la imagen #{id}")),
-                ),
-                ViewJob::Save { gen_id, url, base } => (
-                    gen_id,
-                    fetch_bytes(&agent, &url, true)
-                        .and_then(|b| write_picture(&b, &base))
-                        .map(|path| Msg::Saved { gen_id, path }),
-                ),
-                ViewJob::Fav { .. } => unreachable!("ya tratado arriba"),
-            };
-            match res {
-                Ok(msg) => {
-                    let _ = tx.send(msg);
+                                fuente,
+                                archivo,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::FavFail {
+                                id,
+                                fuente,
+                                msg: format!("{e:#}"),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
                 }
-                Err(e) => {
-                    let _ = tx.send(Msg::Fail {
-                        gen_id,
-                        msg: format!("{e:#}"),
+                ViewJob::VideoFrame { gen_id, id, url } => {
+                    let res =
+                        video_frame(&agent, &url).map(|image| Msg::Frame { gen_id, id, image });
+                    match res {
+                        Ok(msg) => {
+                            let _ = tx.send(msg);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::Fail {
+                                gen_id,
+                                msg: format!("vídeo #{id}: {e:#}"),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                ViewJob::View { gen_id, id, url } => {
+                    let res = fetch_bytes(&agent, &url, true).and_then(|b| {
+                        let img = decode_capped(&b, 4096)?;
+                        Ok(Msg::Full {
+                            gen_id,
+                            id,
+                            image: img,
+                            bytes: b,
+                        })
                     });
+                    send_view_result(&tx, gen_id, res);
+                    ctx.request_repaint();
+                }
+                ViewJob::Save { gen_id, url, base } => {
+                    let res = fetch_bytes(&agent, &url, true)
+                        .and_then(|b| write_picture(&b, &base))
+                        .map(|path| Msg::Saved { gen_id, path });
+                    send_view_result(&tx, gen_id, res);
+                    ctx.request_repaint();
                 }
             }
-            ctx.request_repaint();
         }
     });
+}
+
+fn send_view_result(tx: &Sender<Msg>, gen_id: u64, res: Result<Msg>) {
+    match res {
+        Ok(msg) => {
+            let _ = tx.send(msg);
+        }
+        Err(e) => {
+            let _ = tx.send(Msg::Fail {
+                gen_id,
+                msg: format!("{e:#}"),
+            });
+        }
+    }
+}
+
+/// Descarga un vídeo (si hace falta) y extrae su primer fotograma con ffmpeg.
+/// El fotograma queda cacheado como `.frame.jpg` para volver a verlo al vuelo.
+fn video_frame(agent: &ureq::Agent, url: &str) -> Result<image::RgbaImage> {
+    let key = format!("{:016x}", fnv64(url));
+    let dir = cache_dir();
+    std::fs::create_dir_all(&dir).context("no pude crear la caché")?;
+    let out = dir.join(format!("{key}.frame.jpg"));
+    if !out.exists() {
+        let bytes = fetch_bytes(agent, url, true)?;
+        let src = dir.join(format!("{key}.vid"));
+        std::fs::write(&src, &bytes).context("no pude escribir el vídeo temporal")?;
+        let run = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error"])
+            .arg("-i")
+            .arg(&src)
+            .args(["-frames:v", "1", "-q:v", "3"])
+            .arg(&out)
+            .output();
+        let _ = std::fs::remove_file(&src);
+        let ok = matches!(&run, Ok(o) if o.status.success()) && out.exists();
+        if !ok {
+            anyhow::bail!("ffmpeg no pudo extraer un fotograma (¿está instalado?)");
+        }
+    }
+    let b = std::fs::read(&out).context("leyendo el fotograma")?;
+    decode_capped(&b, 4096)
 }
 
 pub fn selftest() -> Result<()> {

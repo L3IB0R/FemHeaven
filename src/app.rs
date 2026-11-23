@@ -331,6 +331,20 @@ impl FemApp {
                     Ok(()) => self.status = "foto de perfil guardada".into(),
                     Err(e) => self.status = format!("avatar: {e:#}"),
                 },
+                Msg::Frame { gen_id, id, image }
+                    if gen_id == self.gen_id && self.full_id == Some(id) =>
+                {
+                    let (w, h) = (image.width() as usize, image.height() as usize);
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], image.as_raw());
+                    let handle = self.ctx.load_texture(
+                        format!("frame-{id}"),
+                        ci,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.full = Some(Tex { handle, w, h });
+                    self.full_loading = false;
+                    self.status = format!("vídeo #{id} — pulsa ▶ para reproducir");
+                }
                 Msg::Suggest { seq, items } if seq == self.suggest_seq => {
                     self.suggestions = items;
                 }
@@ -570,12 +584,21 @@ impl FemApp {
             return;
         };
         self.full_id = Some(p.id);
-        if p.is_video || p.view.is_empty() {
-            self.status = if p.is_video {
-                format!("#{} es vídeo (M2 lo reproducirá)", p.id)
-            } else {
-                format!("#{} sin imagen", p.id)
+        if p.is_video {
+            // Vista previa: primer fotograma vía ffmpeg; el botón «reproducir»
+            // lanza mpv con sonido sobre el archivo original.
+            self.full_loading = true;
+            self.status = format!("preparando vídeo #{}…", p.id);
+            let job = ViewJob::VideoFrame {
+                gen_id: self.gen_id,
+                id: p.id,
+                url: p.view.clone(),
             };
+            let _ = self.tx_view.send(job);
+            return;
+        }
+        if p.view.is_empty() {
+            self.status = format!("#{} sin imagen", p.id);
             return;
         }
         self.full_loading = true;
@@ -606,6 +629,38 @@ impl FemApp {
         self.full_loading = false;
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
+    }
+
+    // ---------- vídeo ----------
+
+    /// Reproduce el vídeo con mpv (con sonido); si no está, con ffplay.
+    fn play_video(&mut self, p: &Post) {
+        let url = p.save_url();
+        if url.is_empty() {
+            self.status = "este vídeo no tiene archivo".into();
+            return;
+        }
+        let mpv_ok = std::process::Command::new("mpv")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let launched = if mpv_ok {
+            std::process::Command::new("mpv")
+                .args(["--no-terminal", "--title=FemHeaven"])
+                .arg(url)
+                .spawn()
+                .map(|_| "mpv")
+        } else {
+            std::process::Command::new("ffplay")
+                .args(["-autoexit", "-window_title", "FemHeaven"])
+                .arg(url)
+                .spawn()
+                .map(|_| "ffplay")
+        };
+        self.status = match launched {
+            Ok(player) => format!("reproduciendo #{} en {player}…", p.id),
+            Err(e) => format!("no pude reproducir (¿instalas mpv?): {e}"),
+        };
     }
 
     // ---------- guardado ----------
@@ -911,7 +966,16 @@ impl FemApp {
             ui.label(RichText::new(status).color(ACCENT).strong());
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let hint = if self.view_idx.is_some() {
-                    "← → imagen · rueda zoom · F favorita · S guardar · Esc vuelve"
+                    let is_vid = self
+                        .view_idx
+                        .and_then(|i| self.active_list().get(i))
+                        .map(|p| p.is_video)
+                        .unwrap_or(false);
+                    if is_vid {
+                        "Espacio ▶ reproducir · ← → imagen · rueda zoom · F favorita · Esc vuelve"
+                    } else {
+                        "← → imagen · rueda zoom · F favorita · S guardar · Esc vuelve"
+                    }
                 } else if self.tab == Tab::Perfil {
                     "todo se guarda solo en ~/FemHeavenData"
                 } else {
@@ -1103,13 +1167,28 @@ impl FemApp {
                 );
             }
         } else if p.is_video {
-            ui.painter().text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                "[ vídeo ]\nM2 lo reproducirá aquí",
-                FontId::proportional(22.0),
-                Color32::GRAY,
-            );
+            if self.full_loading {
+                let sp = Rect::from_center_size(
+                    area.center() + Vec2::new(0.0, -24.0),
+                    Vec2::splat(24.0),
+                );
+                ui.put(sp, egui::Spinner::new());
+                ui.painter().text(
+                    area.center() + Vec2::new(0.0, 20.0),
+                    Align2::CENTER_CENTER,
+                    "preparando el vídeo…",
+                    FontId::proportional(16.0),
+                    Color32::GRAY,
+                );
+            } else {
+                ui.painter().text(
+                    area.center(),
+                    Align2::CENTER_CENTER,
+                    "[ vídeo ]",
+                    FontId::proportional(22.0),
+                    Color32::GRAY,
+                );
+            }
         } else if self.full_loading {
             let sp =
                 Rect::from_center_size(area.center() + Vec2::new(0.0, -24.0), Vec2::splat(24.0));
@@ -1129,6 +1208,19 @@ impl FemApp {
                 FontId::proportional(16.0),
                 Color32::GRAY,
             );
+        }
+
+        // Botón de reproducción para vídeos (mpv con sonido).
+        let mut play = false;
+        if p.is_video {
+            let r = Rect::from_center_size(area.center(), Vec2::new(258.0, 44.0));
+            let btn = ui.put(
+                r,
+                egui::Button::new(RichText::new("▶  reproducir con sonido").size(16.0))
+                    .fill(Color32::from_black_alpha(190))
+                    .stroke(Stroke::new(1.5, ACCENT)),
+            );
+            play = btn.clicked();
         }
 
         // teclado (nada si se está escribiendo en un campo)
@@ -1154,6 +1246,9 @@ impl FemApp {
             if ui.input(|i| i.key_pressed(Key::Minus)) {
                 self.zoom = (self.zoom * 0.8).clamp(0.1, 16.0);
             }
+            if p.is_video && ui.input(|i| i.key_pressed(Key::Space)) {
+                play = true;
+            }
             if ui.input(|i| i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus)) {
                 self.zoom = (self.zoom * 1.25).clamp(0.1, 16.0);
             }
@@ -1175,6 +1270,9 @@ impl FemApp {
         }
         if resp.dragged() {
             self.pan += resp.drag_delta();
+        }
+        if play {
+            self.play_video(&p);
         }
 
         // HUD inferior
