@@ -59,6 +59,13 @@ pub enum ViewJob {
         id: u64,
         url: String,
     },
+    /// Exporta una favorita con el ratio y la resolución elegidos.
+    Export {
+        from: String,
+        ratio: data::Ratio,
+        res: data::Resolucion,
+        base: String,
+    },
 }
 
 pub enum Msg {
@@ -105,6 +112,10 @@ pub enum Msg {
         gen_id: u64,
         id: u64,
         image: image::RgbaImage,
+    },
+    /// Resultado de exportar una favorita (mensaje para la barra de estado).
+    Export {
+        msg: String,
     },
     /// Sugerencias de autocompletado para la barra de búsqueda.
     Suggest {
@@ -211,6 +222,73 @@ pub fn write_into(dir: &Path, bytes: &[u8], base: &str) -> Result<PathBuf> {
 pub fn write_picture(bytes: &[u8], base: &str) -> Result<String> {
     let path = write_into(&data::descargas_dir(), bytes, base)?;
     Ok(format!("guardada: {}", path.display()))
+}
+
+/// Exporta una imagen al ratio y la resolución elegidos.
+///
+/// - Recorte centrado «cover» al ratio (si no es `Original`).
+/// - Redimensión del lado mayor (si no es `Original`).
+/// - Sale en `~/FemHeavenData/exportaciones/` sin pisar lo ya exportado.
+pub fn export_picture(
+    bytes: &[u8],
+    ratio: data::Ratio,
+    res: data::Resolucion,
+    base: &str,
+) -> Result<String> {
+    let mut img = image::load_from_memory(bytes).context("no entiendo esa imagen")?;
+    let (iw, ih) = img.dimensions();
+
+    // Recorte «cover»: llena el ratio elegido sin deformar.
+    if let Some((aw, ah)) = ratio.aspect() {
+        let a = aw / ah;
+        let (cw, ch) = if (iw as f64 / ih as f64) > a {
+            (((ih as f64 * a) as u32).max(1), ih)
+        } else {
+            (iw, ((iw as f64 / a) as u32).max(1))
+        };
+        let x = (iw - cw) / 2;
+        let y = (ih - ch) / 2;
+        img = img.crop_imm(x, y, cw, ch);
+    }
+
+    // Redimensión por el lado mayor.
+    if let Some(long) = res.long_side() {
+        let (w, h) = (img.width(), img.height());
+        let cur = w.max(h);
+        if cur > long {
+            let scale = long as f32 / cur as f32;
+            let (nw, nh) = (
+                ((w as f32 * scale) as u32).max(1),
+                ((h as f32 * scale) as u32).max(1),
+            );
+            img = img.resize(nw, nh, image::imageops::FilterType::Lanczos3);
+        }
+    }
+
+    let dir = data::export_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("no pude crear {}", dir.display()))?;
+    let is_png = matches!(image::guess_format(bytes), Ok(image::ImageFormat::Png));
+    let ext = if is_png { "png" } else { "jpg" };
+    let path = dir.join(format!("{base}_{}_{}.{}", ratio.label(), res.label(), ext));
+    if !path.exists() {
+        if is_png {
+            img.save(&path)
+                .with_context(|| format!("no pude escribir {}", path.display()))?;
+        } else {
+            use image::ImageEncoder;
+            let rgb = img.to_rgb8();
+            let f = std::fs::File::create(&path)
+                .with_context(|| format!("no pude escribir {}", path.display()))?;
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(f, 92);
+            enc.write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )?;
+        }
+    }
+    Ok(format!("exportada: {}", path.display()))
 }
 
 pub fn spawn_search_thread(
@@ -462,6 +540,27 @@ pub fn spawn_view_thread(
                     }
                     ctx.request_repaint();
                 }
+                ViewJob::Export {
+                    from,
+                    ratio,
+                    res,
+                    base,
+                } => {
+                    let outcome = (|| -> Result<String> {
+                        let bytes = if std::path::Path::new(&from).exists() {
+                            std::fs::read(&from).context("leyendo la favorita")?
+                        } else {
+                            fetch_bytes(&agent, &from, true)?
+                        };
+                        export_picture(&bytes, ratio, res, &base)
+                    })();
+                    let msg = match outcome {
+                        Ok(m) => m,
+                        Err(e) => format!("exportar: {e:#}"),
+                    };
+                    let _ = tx.send(Msg::Export { msg });
+                    ctx.request_repaint();
+                }
                 ViewJob::View { gen_id, id, url } => {
                     let res = fetch_bytes(&agent, &url, true).and_then(|b| {
                         let img = decode_capped(&b, 4096)?;
@@ -571,6 +670,22 @@ pub fn selftest() -> Result<()> {
         let top = booru::fetch(&a, s, tag, 0, Rating::Todo, Sort::Puntaje)?;
         println!("  orden por puntaje: {} posts", top.len());
     }
+
+    // Exportación de favoritas: 9:16 + 1080p sobre una imagen generada.
+    let pink = image::RgbaImage::from_pixel(120, 240, image::Rgba([255, 105, 180, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    pink.write_to(&mut png, image::ImageFormat::Png)?;
+    let msg = export_picture(
+        &png.into_inner(),
+        data::Ratio::R9x16,
+        data::Resolucion::P1080,
+        "selftest_export",
+    )?;
+    println!("  {msg}");
+    if let Some(p) = msg.strip_prefix("exportada: ") {
+        let _ = std::fs::remove_file(p);
+    }
+
     println!("TODO OK");
     Ok(())
 }

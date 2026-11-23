@@ -22,6 +22,79 @@ use crate::booru::{Rating, Sort, Source};
 /// Número máximo de búsquedas que guarda el historial.
 const HISTORIAL_MAX: usize = 40;
 
+/// Relación de aspecto al exportar una favorita.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Ratio {
+    Original,
+    R9x16,
+    R1x1,
+    R16x9,
+}
+
+impl Ratio {
+    pub const ALL: [Ratio; 4] = [Ratio::Original, Ratio::R9x16, Ratio::R1x1, Ratio::R16x9];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Ratio::Original => "original",
+            Ratio::R9x16 => "9:16",
+            Ratio::R1x1 => "1:1",
+            Ratio::R16x9 => "16:9",
+        }
+    }
+
+    /// Relación de aspecto (ancho, alto) para el recorte «cover».
+    pub fn aspect(self) -> Option<(f64, f64)> {
+        match self {
+            Ratio::Original => None,
+            Ratio::R9x16 => Some((9.0, 16.0)),
+            Ratio::R1x1 => Some((1.0, 1.0)),
+            Ratio::R16x9 => Some((16.0, 9.0)),
+        }
+    }
+}
+
+/// Resolución de exportación (lado mayor de la imagen).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Resolucion {
+    Original,
+    P720,
+    P1080,
+    P1440,
+    P2160,
+}
+
+impl Resolucion {
+    pub const ALL: [Resolucion; 5] = [
+        Resolucion::Original,
+        Resolucion::P720,
+        Resolucion::P1080,
+        Resolucion::P1440,
+        Resolucion::P2160,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Resolucion::Original => "original",
+            Resolucion::P720 => "720p",
+            Resolucion::P1080 => "1080p",
+            Resolucion::P1440 => "1440p",
+            Resolucion::P2160 => "4K",
+        }
+    }
+
+    /// Valor del lado mayor en píxeles (None = no redimensionar).
+    pub fn long_side(self) -> Option<u32> {
+        match self {
+            Resolucion::Original => None,
+            Resolucion::P720 => Some(1280),
+            Resolucion::P1080 => Some(1920),
+            Resolucion::P1440 => Some(2560),
+            Resolucion::P2160 => Some(3840),
+        }
+    }
+}
+
 pub fn base_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join("FemHeavenData")
@@ -33,6 +106,10 @@ pub fn descargas_dir() -> PathBuf {
 
 pub fn favoritas_dir() -> PathBuf {
     base_dir().join("favoritas")
+}
+
+pub fn export_dir() -> PathBuf {
+    base_dir().join("exportaciones")
 }
 
 pub fn avatar_path() -> PathBuf {
@@ -69,6 +146,9 @@ pub struct Perfil {
     pub artistas: Vec<String>,
     /// La bienvenida (onboarding) ya se mostró una vez.
     pub bienvenida_hecha: bool,
+    /// Ajustes de exportación de favoritas (solo dentro del perfil).
+    pub export_ratio: Ratio,
+    pub export_res: Resolucion,
 }
 
 impl Default for Perfil {
@@ -83,6 +163,8 @@ impl Default for Perfil {
             gustos: vec!["femboy".to_string()],
             artistas: Vec::new(),
             bienvenida_hecha: false,
+            export_ratio: Ratio::Original,
+            export_res: Resolucion::Original,
         }
     }
 }

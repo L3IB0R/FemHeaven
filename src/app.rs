@@ -417,6 +417,9 @@ impl FemApp {
                     self.full_loading = false;
                     self.status = format!("vídeo #{id} — pulsa ▶ para reproducir");
                 }
+                Msg::Export { msg } => {
+                    self.status = msg;
+                }
                 Msg::Suggest { seq, items } if seq == self.suggest_seq => {
                     self.suggestions = items;
                 }
@@ -702,6 +705,85 @@ impl FemApp {
         self.full_loading = false;
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
+    }
+
+    // ---------- vídeo ----------
+
+    /// Exporta una favorita con los ajustes del perfil (ratio + resolución).
+    fn export_fav(&mut self, idx: usize) {
+        let Some(p) = self.fav_posts.get(idx).cloned() else {
+            return;
+        };
+        if p.is_video {
+            self.status = "los vídeos no se exportan — solo imágenes".into();
+            return;
+        }
+        let from = self
+            .store
+            .find_favorita(p.fuente, p.id)
+            .and_then(|i| {
+                let a = self.store.favoritas[i].archivo.clone();
+                if a.is_empty() {
+                    None
+                } else {
+                    Some(data::favoritas_dir().join(a).display().to_string())
+                }
+            })
+            .unwrap_or_else(|| p.save_url().to_string());
+        let base = self.file_base(&p);
+        let job = ViewJob::Export {
+            from,
+            ratio: self.store.perfil.export_ratio,
+            res: self.store.perfil.export_res,
+            base,
+        };
+        if self.tx_view.send(job).is_ok() {
+            self.status = format!(
+                "exportando #{} ({} · {})…",
+                p.id,
+                self.store.perfil.export_ratio.label(),
+                self.store.perfil.export_res.label(),
+            );
+        }
+    }
+
+    /// Exporta todas las favoritas de golpe (imágenes, sin vídeos).
+    fn export_all_favs(&mut self) {
+        let ratio = self.store.perfil.export_ratio;
+        let res = self.store.perfil.export_res;
+        let mut n = 0;
+        for p in self.fav_posts.clone() {
+            if p.is_video {
+                continue;
+            }
+            let from = self
+                .store
+                .find_favorita(p.fuente, p.id)
+                .and_then(|i| {
+                    let a = self.store.favoritas[i].archivo.clone();
+                    if a.is_empty() {
+                        None
+                    } else {
+                        Some(data::favoritas_dir().join(a).display().to_string())
+                    }
+                })
+                .unwrap_or_else(|| p.save_url().to_string());
+            let base = self.file_base(&p);
+            let job = ViewJob::Export {
+                from,
+                ratio,
+                res,
+                base,
+            };
+            if self.tx_view.send(job).is_ok() {
+                n += 1;
+            }
+        }
+        self.status = if n == 0 {
+            "nada que exportar".into()
+        } else {
+            format!("exportando {n} favoritas a exportaciones/ …")
+        };
     }
 
     // ---------- vídeo ----------
@@ -1302,6 +1384,22 @@ impl FemApp {
             play = btn.clicked();
         }
 
+        // Exportar: solo desde favoritas (nunca fuera del perfil).
+        let mut export_now = false;
+        if self.tab == Tab::Favoritas {
+            let r = Rect::from_min_size(
+                Pos2::new(area.right() - 138.0, area.top() + 10.0),
+                Vec2::new(128.0, 30.0),
+            );
+            let btn = ui.put(
+                r,
+                egui::Button::new(RichText::new("⤓ exportar").color(Color32::WHITE))
+                    .fill(Color32::from_black_alpha(190))
+                    .stroke(Stroke::new(1.5, ACCENT)),
+            );
+            export_now = btn.clicked();
+        }
+
         // teclado (nada si se está escribiendo en un campo)
         if !ui.ctx().egui_wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -1352,6 +1450,9 @@ impl FemApp {
         }
         if play {
             self.play_video(&p);
+        }
+        if export_now {
+            self.export_fav(idx);
         }
 
         // HUD inferior
@@ -1643,6 +1744,61 @@ impl FemApp {
                     if n > 0 && ui.button("abrir carpeta").clicked() {
                         let _ = std::process::Command::new("xdg-open")
                             .arg(data::favoritas_dir())
+                            .spawn();
+                    }
+                });
+
+                // Exportación: solo aquí, dentro del perfil.
+                ui.add_space(6.0);
+                ui.label(RichText::new("Exportar").strong());
+                ui.label(
+                    RichText::new(
+                        "opcional: cambia el formato y la resolución al exportar — \
+                         por defecto se guarda tal cual",
+                    )
+                    .weak(),
+                );
+                let nf = self.store.favoritas.len();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("formato:");
+                    let c = egui::ComboBox::from_id_salt("exp-ratio")
+                        .selected_text(self.store.perfil.export_ratio.label())
+                        .show_ui(ui, |ui| {
+                            for r in data::Ratio::ALL {
+                                ui.selectable_value(
+                                    &mut self.store.perfil.export_ratio,
+                                    r,
+                                    r.label(),
+                                );
+                            }
+                        });
+                    if c.response.changed() {
+                        self.store.save_perfil();
+                    }
+
+                    ui.label("resolución:");
+                    let c = egui::ComboBox::from_id_salt("exp-res")
+                        .selected_text(self.store.perfil.export_res.label())
+                        .show_ui(ui, |ui| {
+                            for r in data::Resolucion::ALL {
+                                ui.selectable_value(
+                                    &mut self.store.perfil.export_res,
+                                    r,
+                                    r.label(),
+                                );
+                            }
+                        });
+                    if c.response.changed() {
+                        self.store.save_perfil();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if nf > 0 && ui.button("exportar todas").clicked() {
+                        self.export_all_favs();
+                    }
+                    if ui.button("abrir exportaciones").clicked() {
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(data::export_dir())
                             .spawn();
                     }
                 });
