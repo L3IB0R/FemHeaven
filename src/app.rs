@@ -139,6 +139,11 @@ pub struct FemApp {
     /// Borradores para añadir tags al feed desde el perfil.
     nuevo_gusto: String,
     nuevo_artista: String,
+    /// Colección visible en Favoritas (None = todas) y borrador de nombre.
+    coleccion_activa: Option<String>,
+    nueva_colec: String,
+    /// Próximo salto del pase de diapositivas (None = parado).
+    slide_next: Option<Instant>,
 
     /// Arranque: splash → bienvenida única → app.
     fase: Fase,
@@ -251,6 +256,9 @@ impl FemApp {
             feed_posts: Vec::new(),
             nuevo_gusto: String::new(),
             nuevo_artista: String::new(),
+            coleccion_activa: None,
+            nueva_colec: String::new(),
+            slide_next: None,
             focus: 0,
             focus_scroll: false,
             enter_consumed: false,
@@ -292,6 +300,7 @@ impl FemApp {
             return;
         }
         self.tab = tab;
+        self.slide_next = None;
         self.close_viewer();
         self.focus = 0;
         self.focus_scroll = true;
@@ -573,7 +582,26 @@ impl FemApp {
     }
 
     fn rebuild_fav_posts(&mut self) {
-        self.fav_posts = self.store.favoritas.iter().map(favorita_to_post).collect();
+        let filtro = self.coleccion_activa.clone();
+        let cols = &self.store.colecciones;
+        self.fav_posts = self
+            .store
+            .favoritas
+            .iter()
+            .filter(|f| match &filtro {
+                None => true,
+                Some(name) => cols
+                    .iter()
+                    .find(|c| &c.nombre == name)
+                    .is_some_and(|c| c.items.contains(&(f.fuente, f.id))),
+            })
+            .map(favorita_to_post)
+            .collect();
+        if let Some(idx) = self.view_idx
+            && idx >= self.fav_posts.len()
+        {
+            self.close_viewer();
+        }
     }
 
     fn ensure_fav_thumbs(&mut self) {
@@ -1038,6 +1066,9 @@ impl FemApp {
         });
 
         if self.tab != Tab::Galeria {
+            if self.tab == Tab::Favoritas {
+                self.fav_toolbar(ui);
+            }
             return;
         }
         let mut te_has_focus = false;
@@ -1266,8 +1297,127 @@ impl FemApp {
         }
     }
 
-    // ---------- barra inferior ----------
+    // ---------- barra de favoritas ----------
 
+    /// Barra propia de la pestaña Favoritas: colecciones y pase de diapositivas.
+    fn fav_toolbar(&mut self, ui: &mut egui::Ui) {
+        let nombres: Vec<String> = self
+            .store
+            .colecciones
+            .iter()
+            .map(|c| c.nombre.clone())
+            .collect();
+        let n = self.store.favoritas.len();
+        let vis: Option<(Source, u64)> = self
+            .view_idx
+            .and_then(|i| self.fav_posts.get(i))
+            .map(|p| (p.fuente, p.id));
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("♥ {n}")).color(self.accent).strong());
+
+            // Ver solo una colección.
+            ui.label("ver:");
+            let mut cambiar = false;
+            let c = egui::ComboBox::from_id_salt("col-ver")
+                .selected_text(
+                    self.coleccion_activa
+                        .clone()
+                        .unwrap_or_else(|| "todas".into()),
+                )
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut self.coleccion_activa, None, "todas")
+                        .clicked()
+                    {
+                        cambiar = true;
+                    }
+                    for nombre in &nombres {
+                        if ui
+                            .selectable_value(
+                                &mut self.coleccion_activa,
+                                Some(nombre.clone()),
+                                nombre,
+                            )
+                            .clicked()
+                        {
+                            cambiar = true;
+                        }
+                    }
+                });
+            if cambiar || c.response.changed() {
+                self.rebuild_fav_posts();
+                self.focus = 0;
+            }
+
+            // Crear colección.
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut self.nueva_colec)
+                    .hint_text("nueva colección…")
+                    .desired_width(150.0),
+            );
+            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (ui.button("crear").clicked() || enter) && !self.nueva_colec.trim().is_empty() {
+                if self.store.add_coleccion(&self.nueva_colec) {
+                    self.status = format!("colección «{}» creada", self.nueva_colec.trim());
+                } else {
+                    self.status = "esa colección ya existe (o está vacía)".into();
+                }
+                self.nueva_colec.clear();
+            }
+            if let Some(nombre) = self.coleccion_activa.clone()
+                && ui.small_button("borrar colección").clicked()
+            {
+                self.store.remove_coleccion(&nombre);
+                self.coleccion_activa = None;
+                self.rebuild_fav_posts();
+                self.status = format!("colección «{nombre}» borrada");
+            }
+
+            // Añadir/quitar la imagen visible de una colección.
+            if let Some((fuente, id)) = vis {
+                ui.separator();
+                ui.label("esta imagen →");
+                let mut pick: Option<String> = None;
+                let _ = egui::ComboBox::from_id_salt("col-add")
+                    .selected_text("elegir…")
+                    .show_ui(ui, |ui| {
+                        for nombre in &nombres {
+                            if ui.button(nombre).clicked() {
+                                pick = Some(nombre.clone());
+                                ui.close();
+                            }
+                        }
+                        if nombres.is_empty() {
+                            ui.label("crea una primero ↑");
+                        }
+                    });
+                if let Some(nombre) = pick {
+                    let dentro = self.store.toggle_en_coleccion(&nombre, fuente, id);
+                    self.status = if dentro {
+                        format!("guardada en «{nombre}»")
+                    } else {
+                        format!("quitada de «{nombre}»")
+                    };
+                    if self.coleccion_activa.as_deref() == Some(nombre.as_str()) {
+                        self.rebuild_fav_posts();
+                    }
+                }
+            }
+
+            // Pase de diapositivas.
+            ui.separator();
+            if self.slide_next.is_some() {
+                if ui.button("⏹ parar pase").clicked() {
+                    self.slide_next = None;
+                }
+            } else if n > 0 && ui.button("▶ pase de favoritas").clicked() {
+                self.slide_next = Some(Instant::now());
+            }
+        });
+    }
+
+    // ---------- barra inferior ----------
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.add_space(6.0);
@@ -2442,6 +2592,27 @@ impl eframe::App for FemApp {
                 return;
             }
             Fase::Normal => {}
+        }
+
+        // Pase de diapositivas sobre las favoritas.
+        if let Some(next) = self.slide_next {
+            if self.tab == Tab::Favoritas {
+                if Instant::now() >= next {
+                    if self.view_idx.is_none() {
+                        if self.fav_posts.is_empty() {
+                            self.slide_next = None;
+                        } else {
+                            self.show_post(0);
+                        }
+                    } else {
+                        self.step(1);
+                    }
+                    self.slide_next = Some(Instant::now() + Duration::from_secs(3));
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            } else {
+                self.slide_next = None;
+            }
         }
 
         if self.busy || self.full_loading {

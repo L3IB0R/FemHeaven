@@ -224,12 +224,20 @@ impl Perfil {
     }
 }
 
+/// Colección temática de favoritas (carpeta dentro del índice).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Coleccion {
+    pub nombre: String,
+    pub items: Vec<(Source, u64)>,
+}
+
 /// Casa de datos: carga, guarda y expone las carpetas.
 pub struct Store {
     pub dir: PathBuf,
     pub perfil: Perfil,
     pub favoritas: Vec<Favorita>,
     pub historial: Vec<String>,
+    pub colecciones: Vec<Coleccion>,
 }
 
 impl Store {
@@ -241,12 +249,14 @@ impl Store {
         let perfil_path = dir.join("perfil.json");
         let fav_path = dir.join("favoritas.json");
         let hist_path = dir.join("historial.json");
+        let col_path = dir.join("colecciones.json");
 
         let mut perfil: Perfil = read_json(&perfil_path).unwrap_or_default();
         let mut favoritas: Vec<Favorita> = read_json(&fav_path).unwrap_or_default();
         // Entradas cuya descarga no llegó a completarse: fuera.
         favoritas.retain(|f| !f.archivo.is_empty());
         let historial: Vec<String> = read_json(&hist_path).unwrap_or_default();
+        let colecciones: Vec<Coleccion> = read_json(&col_path).unwrap_or_default();
 
         if perfil.stats.desde == 0 {
             perfil.stats.desde = std::time::SystemTime::now()
@@ -265,12 +275,16 @@ impl Store {
         if !hist_path.exists() {
             let _ = write_json(&hist_path, &historial);
         }
+        if !col_path.exists() {
+            let _ = write_json(&col_path, &colecciones);
+        }
 
         Self {
             dir,
             perfil,
             favoritas,
             historial,
+            colecciones,
         }
     }
 
@@ -284,6 +298,55 @@ impl Store {
 
     pub fn save_historial(&self) {
         let _ = write_json(&self.dir.join("historial.json"), &self.historial);
+    }
+
+    pub fn save_colecciones(&self) {
+        let _ = write_json(&self.dir.join("colecciones.json"), &self.colecciones);
+    }
+
+    // ---------- colecciones ----------
+
+    /// Crea una colección. Devuelve false si está vacía o ya existe.
+    pub fn add_coleccion(&mut self, nombre: &str) -> bool {
+        let nombre = nombre.trim();
+        if nombre.is_empty() || self.colecciones.iter().any(|c| c.nombre == nombre) {
+            return false;
+        }
+        self.colecciones.push(Coleccion {
+            nombre: nombre.to_string(),
+            items: Vec::new(),
+        });
+        self.save_colecciones();
+        true
+    }
+
+    pub fn remove_coleccion(&mut self, nombre: &str) {
+        self.colecciones.retain(|c| c.nombre != nombre);
+        self.save_colecciones();
+    }
+
+    /// Añade o quita una favorita de la colección. Devuelve si quedó dentro.
+    pub fn toggle_en_coleccion(&mut self, nombre: &str, fuente: Source, id: u64) -> bool {
+        let Some(col) = self.colecciones.iter_mut().find(|c| c.nombre == nombre) else {
+            return false;
+        };
+        let item = (fuente, id);
+        if let Some(pos) = col.items.iter().position(|i| *i == item) {
+            col.items.remove(pos);
+            self.save_colecciones();
+            false
+        } else {
+            col.items.push(item);
+            self.save_colecciones();
+            true
+        }
+    }
+
+    pub fn en_coleccion(&self, nombre: &str, fuente: Source, id: u64) -> bool {
+        self.colecciones
+            .iter()
+            .find(|c| c.nombre == nombre)
+            .is_some_and(|c| c.items.contains(&(fuente, id)))
     }
 
     /// Apunta el perfil a una foto nueva ya guardada en `avatar.png`.
@@ -320,6 +383,18 @@ impl Store {
             let _ = std::fs::remove_file(self.dir.join("favoritas").join(&fav.archivo));
         }
         self.save_favoritas();
+        // La quitamos también de cualquier colección que la contenga.
+        let antes: Vec<String> = self
+            .colecciones
+            .iter()
+            .filter(|c| c.items.contains(&(fuente, id)))
+            .map(|c| c.nombre.clone())
+            .collect();
+        if !antes.is_empty() {
+            for nombre in antes {
+                let _ = self.toggle_en_coleccion(&nombre, fuente, id);
+            }
+        }
         Some(fav.archivo)
     }
 
@@ -412,6 +487,26 @@ pub fn selftest() -> Result<()> {
     store.perfil.gustos = gustos_orig;
     store.save_perfil();
 
-    println!("datos: perfil, favoritas, historial y gustos OK");
+    // colecciones (se respeta lo que ya tuvieras)
+    let cols_orig = store.colecciones.clone();
+    anyhow::ensure!(store.add_coleccion("selftest_col"), "no creó la colección");
+    anyhow::ensure!(!store.add_coleccion("selftest_col"), "duplicó la colección");
+    store.toggle_en_coleccion("selftest_col", Source::Danbooru, 42);
+    anyhow::ensure!(
+        Store::load().en_coleccion("selftest_col", Source::Danbooru, 42),
+        "la colección no persiste"
+    );
+    store.remove_coleccion("selftest_col");
+    anyhow::ensure!(
+        Store::load()
+            .colecciones
+            .iter()
+            .all(|c| c.nombre != "selftest_col"),
+        "la colección no se quitó"
+    );
+    store.colecciones = cols_orig;
+    store.save_colecciones();
+
+    println!("datos: perfil, favoritas, historial, gustos y colecciones OK");
     Ok(())
 }
