@@ -153,6 +153,35 @@ fn card_stroke(accent: Color32) -> Stroke {
     Stroke::new(1.0, accent.gamma_multiply(0.35))
 }
 
+/// Tarjeta redondeada: la unidad visual de la app (perfil, ajustes…).
+fn card_frame(accent: Color32) -> egui::Frame {
+    egui::Frame::new()
+        .fill(card_bg())
+        .corner_radius(16.0)
+        .stroke(card_stroke(accent))
+        .inner_margin(egui::Margin::symmetric(26, 22))
+}
+
+/// Botón alto, cómodo de pulsar.
+fn btn(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).size(16.0)).min_size(Vec2::new(0.0, 42.0))
+}
+
+/// Píldora de estadística: (título, valor).
+fn pill(ui: &mut egui::Ui, titulo: &str, valor: String, accent: Color32) {
+    egui::Frame::new()
+        .fill(accent.gamma_multiply(0.16))
+        .corner_radius(999.0)
+        .stroke(Stroke::new(1.0, accent.gamma_multiply(0.55)))
+        .inner_margin(egui::Margin::symmetric(18, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(titulo).size(15.0).weak());
+                ui.label(RichText::new(valor).size(19.0).strong().color(accent));
+            });
+        });
+}
+
 /// Columna centrada de ancho fijo: el contenido nunca pega a los bordes.
 fn column<R>(ui: &mut egui::Ui, max: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let w = max.min(ui.available_width());
@@ -1204,11 +1233,22 @@ impl FemApp {
                 self.user_search(0);
             }
 
-            let te = ui.add(
-                egui::TextEdit::singleline(&mut self.tags)
-                    .hint_text("femboy · anime · …")
-                    .desired_width(240.0),
-            );
+            // Campo de búsqueda alto y redondeado (estilo Pinterest).
+            let bg = ui.visuals().extreme_bg_color;
+            let te = egui::Frame::new()
+                .fill(bg)
+                .corner_radius(12.0)
+                .stroke(Stroke::new(1.0, self.accent.gamma_multiply(0.55)))
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tags)
+                            .frame(egui::Frame::new())
+                            .hint_text("femboy · anime · …")
+                            .desired_width(360.0),
+                    )
+                })
+                .inner;
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
             if enter && (te.has_focus() || te.lost_focus()) {
                 // Enter en el cuadro: busca lo escrito (y lo gasta para que
@@ -1237,7 +1277,7 @@ impl FemApp {
                 self.suggestions.clear();
             }
             te_has_focus = te.has_focus();
-            if ui.button("Buscar").clicked() {
+            if ui.add(btn("Buscar")).clicked() {
                 self.suggestions.clear();
                 self.user_search(0);
             }
@@ -2329,57 +2369,40 @@ impl FemApp {
     // ---------- perfil ----------
 
     fn draw_profile(&mut self, ui: &mut egui::Ui) {
+        let accent = self.accent;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    // avatar
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, 10.0, Color32::from_rgb(32, 30, 40));
-                    if let Some(t) = &self.avatar {
-                        let inner = rect.shrink(3.0);
-                        ui.painter().image(
-                            t.handle.id(),
-                            inner,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    } else {
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            "🌸",
-                            FontId::proportional(40.0),
-                            Color32::from_rgb(120, 120, 140),
-                        );
-                    }
+                column(ui, 900.0, |ui| {
+                    ui.add_space(30.0);
+                    self.profile_heroes(ui);
+                    ui.add_space(20.0);
 
-                    ui.add_space(14.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Tu rincón").strong().size(20.0));
-                        ui.add_space(6.0);
+                    // --- Tu perfil ---
+                    card_frame(accent).show(ui, |ui| {
+                        self.bloque_titulo(ui, "Tu perfil");
+                        ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            ui.label("nickname:");
+                            ui.label(RichText::new("nickname").size(16.0).weak());
                             let te = ui.add(
                                 egui::TextEdit::singleline(&mut self.store.perfil.nickname)
                                     .hint_text("cómo te llamas…")
-                                    .desired_width(240.0),
+                                    .desired_width(320.0),
                             );
                             if te.changed() {
                                 self.store.save_perfil();
                             }
                         });
-                        ui.horizontal(|ui| {
-                            if ui.button("elegir foto…").clicked() {
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(btn("elegir foto…")).clicked() {
                                 self.pick_avatar_file();
                             }
-                            if ui.button("pegar del portapapeles").clicked() {
+                            if ui.add(btn("pegar del portapapeles")).clicked() {
                                 self.paste_avatar();
                             }
                             if !self.store.perfil.avatar.is_empty()
-                                && ui.button("quitar foto").clicked()
+                                && ui.add(btn("quitar foto")).clicked()
                             {
                                 self.store.clear_avatar();
                                 self.avatar = None;
@@ -2387,12 +2410,12 @@ impl FemApp {
                             }
                         });
                     });
-                });
+                    ui.add_space(16.0);
 
-                // preferencias
-                ui.add_space(16.0);
-                ui.label(RichText::new("Preferencias").strong().size(16.0));
-                ui.add_space(4.0);
+                    // --- Preferencias ---
+                    card_frame(accent).show(ui, |ui| {
+                        self.bloque_titulo(ui, "Preferencias");
+                        ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("fuente:");
                     let c = egui::ComboBox::from_id_salt("pf-src")
@@ -2456,10 +2479,12 @@ impl FemApp {
                     }
                 });
 
-                // tema y ajustes
-                ui.add_space(16.0);
-                ui.label(RichText::new("Tema y ajustes").strong().size(16.0));
-                ui.add_space(4.0);
+                    });
+
+                    // --- Tema y ajustes ---
+                    card_frame(accent).show(ui, |ui| {
+                        self.bloque_titulo(ui, "Tema y ajustes");
+                        ui.add_space(12.0);
                 ui.add(
                     egui::Slider::new(&mut self.store.perfil.celda, 110.0..=320.0)
                         .text("tamaño de miniatura"),
@@ -2503,17 +2528,20 @@ impl FemApp {
                     }
                 });
 
-                // feed personalizado
-                ui.add_space(16.0);
-                ui.label(RichText::new("Tu feed").strong().size(16.0));
-                ui.label(
-                    RichText::new(
-                        "mezcla lo que te gusta para la pestaña Feed — nada de esto limita \
-                         lo que puedes buscar en Galería",
-                    )
-                    .weak(),
-                );
-                ui.add_space(4.0);
+                    });
+
+                    // --- Tu feed ---
+                    card_frame(accent).show(ui, |ui| {
+                        self.bloque_titulo(ui, "Tu feed");
+                        ui.label(
+                            RichText::new(
+                                "mezcla lo que te gusta para la pestaña Feed — nada de esto \
+                                 limita lo que puedes buscar en Galería",
+                            )
+                            .size(16.0)
+                            .weak(),
+                        );
+                        ui.add_space(12.0);
                 ui.label(RichText::new("categorías").strong());
                 let mut remove: Option<usize> = None;
                 ui.horizontal_wrapped(|ui| {
@@ -2611,10 +2639,12 @@ impl FemApp {
                     }
                 });
 
-                // favoritas
-                ui.add_space(16.0);
-                ui.label(RichText::new("Favoritas").strong().size(16.0));
-                ui.add_space(4.0);
+                    });
+
+                    // --- Favoritas ---
+                    card_frame(accent).show(ui, |ui| {
+                        self.bloque_titulo(ui, "Favoritas");
+                        ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let n = self.store.favoritas.len();
                     let s = if n == 1 { "" } else { "s" };
@@ -2628,17 +2658,20 @@ impl FemApp {
                             .spawn();
                     }
                 });
+                    });
 
-                // Exportación: solo aquí, dentro del perfil.
-                ui.add_space(6.0);
-                ui.label(RichText::new("Exportar").strong());
-                ui.label(
-                    RichText::new(
-                        "opcional: cambia el formato y la resolución al exportar — \
-                         por defecto se guarda tal cual",
-                    )
-                    .weak(),
-                );
+                    // --- Exportar (solo aquí, dentro del perfil) ---
+                    card_frame(accent).show(ui, |ui| {
+                        self.bloque_titulo(ui, "Exportar");
+                        ui.label(
+                            RichText::new(
+                                "opcional: cambia el formato y la resolución al exportar — \
+                                 por defecto se guarda tal cual",
+                            )
+                            .size(16.0)
+                            .weak(),
+                        );
+                        ui.add_space(12.0);
                 let nf = self.store.favoritas.len();
                 ui.horizontal_wrapped(|ui| {
                     ui.label("formato:");
@@ -2684,15 +2717,19 @@ impl FemApp {
                     }
                 });
 
-                // historial
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Historial de búsquedas").strong().size(16.0));
-                    if !self.store.historial.is_empty() && ui.small_button("borrar").clicked() {
-                        self.store.clear_historial();
-                    }
-                });
-                ui.add_space(4.0);
+                    });
+
+                    // --- Historial ---
+                    card_frame(accent).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            self.bloque_titulo(ui, "Historial de búsquedas");
+                            if !self.store.historial.is_empty()
+                                && ui.add(btn("borrar")).clicked()
+                            {
+                                self.store.clear_historial();
+                            }
+                        });
+                        ui.add_space(10.0);
                 let hist = self.store.historial.clone();
                 if hist.is_empty() {
                     ui.label(RichText::new("todavía nada — busca algo y quedará aquí").weak());
@@ -2712,51 +2749,110 @@ impl FemApp {
                     }
                 }
 
-                // estadísticas
-                ui.add_space(16.0);
-                ui.label(RichText::new("Estadísticas").strong().size(16.0));
-                ui.add_space(4.0);
-                {
-                    let st = &self.store.perfil.stats;
-                    let favs = self.store.favoritas.len();
-                    let dias = if st.desde > 0 {
-                        let ahora = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0);
-                        format!("hace {} días", ((ahora - st.desde) / 86_400).max(0))
-                    } else {
-                        "hoy".to_string()
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!(" vistas: {}", st.vistas));
-                        ui.separator();
-                        ui.label(format!(" búsquedas: {}", st.busquedas));
-                        ui.separator();
-                        ui.label(format!(" guardadas: {}", st.guardadas));
-                        ui.separator();
-                        ui.label(format!(" exportadas: {}", st.exportadas));
-                        ui.separator();
-                        ui.label(format!(" favoritas: {favs}"));
                     });
-                    ui.label(RichText::new(format!("FemHeaven contigo desde {dias}")).weak());
-                }
 
-                // datos
-                ui.add_space(16.0);
-                ui.label(RichText::new("Datos").strong().size(16.0));
-                ui.label(
-                    RichText::new(format!("{}", self.store.dir.display()))
-                        .weak()
-                        .monospace(),
-                );
-                ui.label(
-                    RichText::new(
-                        "perfil.json · favoritas.json · historial.json · descargas/ · favoritas/",
-                    )
-                    .weak(),
-                );
+                    // --- Datos ---
+                    card_frame(accent).show(ui, |ui| {
+                        self.bloque_titulo(ui, "Datos");
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!("{}", self.store.dir.display()))
+                                .size(16.0)
+                                .weak()
+                                .monospace(),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "perfil.json · favoritas.json · historial.json · colecciones.json · \
+                                 descargas/ · favoritas/ · exportaciones/",
+                            )
+                            .size(15.0)
+                            .weak(),
+                        );
+                    });
+                    ui.add_space(48.0);
+                });
             });
+    }
+
+    // ---------- perfil: piezas ----------
+
+    /// Cabecera del perfil: avatar centrado, nombre grande y estadísticas en píldoras.
+    fn profile_heroes(&mut self, ui: &mut egui::Ui) {
+        let accent = self.accent;
+        let st = self.store.perfil.stats.clone();
+        let favs = self.store.favoritas.len();
+        let dias = if st.desde > 0 {
+            let ahora = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            ((ahora - st.desde) / 86_400).max(0)
+        } else {
+            0
+        };
+
+        ui.vertical_centered(|ui| {
+            // Avatar grande, centrado.
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(120.0), Sense::hover());
+            ui.painter().rect_filled(rect, 26.0, card_bg());
+            ui.painter()
+                .rect_stroke(rect, 26.0, Stroke::new(3.0, accent), StrokeKind::Outside);
+            if let Some(t) = &self.avatar {
+                let inner = rect.shrink(5.0);
+                ui.painter().image(
+                    t.handle.id(),
+                    inner,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "🌸",
+                    FontId::proportional(58.0),
+                    Color32::from_rgb(140, 140, 165),
+                );
+            }
+
+            ui.add_space(18.0);
+            let nick = self.store.perfil.nickname.trim().to_string();
+            let nick = if nick.is_empty() {
+                "Tu rincón".to_string()
+            } else {
+                nick
+            };
+            ui.label(RichText::new(nick).size(42.0).strong().color(accent));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("tu rincón de luz en FemHeaven")
+                    .size(18.0)
+                    .weak(),
+            );
+            ui.add_space(22.0);
+
+            // Estadísticas en píldoras.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                pill(ui, "vistas", st.vistas.to_string(), accent);
+                pill(ui, "búsquedas", st.busquedas.to_string(), accent);
+                pill(ui, "guardadas", st.guardadas.to_string(), accent);
+                pill(ui, "exportadas", st.exportadas.to_string(), accent);
+                pill(ui, "favoritas", favs.to_string(), accent);
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(format!("FemHeaven contigo desde hace {dias} días"))
+                    .size(15.0)
+                    .weak(),
+            );
+        });
+    }
+
+    /// Título grande de cada bloque del perfil.
+    fn bloque_titulo(&self, ui: &mut egui::Ui, titulo: &str) {
+        ui.label(RichText::new(titulo).size(23.0).strong().color(self.accent));
     }
 }
 
