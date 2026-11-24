@@ -20,18 +20,32 @@ const DEFAULT_ACCENT: Color32 = Color32::from_rgb(255, 105, 180);
 const GAP: f32 = 8.0;
 const MAX_THUMBS: usize = 320;
 
-/// Categorías de la bienvenida: (etiqueta, tag para el feed).
-const CATEGORIAS: [(&str, &str); 10] = [
-    ("femboys", "femboy"),
-    ("hentai", "hentai"),
-    ("futanari", "futanari"),
-    ("yaoi", "yaoi"),
-    ("furry", "furry"),
-    ("trap", "trap"),
-    ("sissy", "sissy"),
-    ("milf", "milf"),
-    ("anime", "anime"),
-    ("cute", "cute"),
+/// Categorías de la bienvenida: (emoji, etiqueta, tag para el feed).
+const CATEGORIAS: [(&str, &str, &str); 24] = [
+    ("🌸", "femboys", "femboy"),
+    ("🔞", "hentai", "hentai"),
+    ("🌈", "futanari", "futanari"),
+    ("💫", "yaoi", "yaoi"),
+    ("🐾", "furry", "furry"),
+    ("🎭", "trap", "trap"),
+    ("🎀", "sissy", "sissy"),
+    ("🍓", "milf", "milf"),
+    ("🍥", "anime", "anime"),
+    ("🌼", "cute", "cute"),
+    ("🧸", "cosplay", "cosplay"),
+    ("🖤", "goth", "goth"),
+    ("⚡", "tomboy", "tomboy"),
+    ("🧁", "maid", "maid"),
+    ("🪷", "yuri", "yuri"),
+    ("💦", "lewd", "lewd"),
+    ("💪", "muscular", "muscular"),
+    ("🎨", "ilustración", "illustration"),
+    ("🧊", "3d", "3d"),
+    ("🏫", "colegio", "school_uniform"),
+    ("🩲", "lencería", "lingerie"),
+    ("🐱", "gato", "catgirl"),
+    ("😈", "ahegao", "ahegao"),
+    ("🕶", "gafas", "glasses"),
 ];
 
 /// Paleta de la bienvenida: (nombre, hex).
@@ -77,9 +91,49 @@ fn bg_of(fondo: &str) -> Color32 {
     }
 }
 
-/// Aplica el tema (acento + fondo) a todos los estilos de egui.
+/// Aplica el tema (acento + fondo) a todos los estilos de egui, además de la
+/// escala tipográfica global y el ritmo de la interfaz (aire, botones altos).
 fn apply_theme(ctx: &egui::Context, accent: Color32, bg: Color32) {
     ctx.all_styles_mut(|style| {
+        // --- tipografía global: todo legible de un vistazo ---
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, FontId::proportional(30.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(17.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, FontId::proportional(16.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, FontId::monospace(15.0));
+
+        // --- ritmo: más aire y botones con cuerpo (más fáciles de pulsar) ---
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(14.0, 9.0);
+        style.spacing.interact_size = Vec2::new(38.0, 36.0);
+        style.spacing.scroll.bar_width = 10.0;
+        style.spacing.scroll.bar_outer_margin = 4.0;
+
+        // --- esquinas redondeadas: tarjetas y widgets suaves ---
+        let radio = 10.0;
+        style.visuals.widgets.inactive.corner_radius = radio.into();
+        style.visuals.widgets.hovered.corner_radius = radio.into();
+        style.visuals.widgets.active.corner_radius = radio.into();
+        style.visuals.widgets.open.corner_radius = radio.into();
+        style.visuals.window_corner_radius = 14.0.into();
+        style.visuals.menu_corner_radius = 12.0.into();
+        style.visuals.window_shadow = egui::epaint::Shadow::NONE;
+
+        // --- contraste: texto principal casi blanco ---
+        style.visuals.override_text_color = Some(Color32::from_rgb(238, 235, 245));
+        style.visuals.weak_text_color = Some(Color32::from_rgb(172, 168, 186));
+
+        // --- acento y fondo ---
         style.visuals.selection.bg_fill = accent;
         style.visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
         style.visuals.hyperlink_color = accent;
@@ -87,6 +141,31 @@ fn apply_theme(ctx: &egui::Context, accent: Color32, bg: Color32) {
         style.visuals.window_fill = bg;
         style.visuals.panel_fill = bg;
     });
+}
+
+/// Color de fondo de una tarjeta (unidad visual de la app).
+fn card_bg() -> Color32 {
+    Color32::from_rgb(33, 31, 42)
+}
+
+/// Borde sutil de tarjeta.
+fn card_stroke(accent: Color32) -> Stroke {
+    Stroke::new(1.0, accent.gamma_multiply(0.35))
+}
+
+/// Columna centrada de ancho fijo: el contenido nunca pega a los bordes.
+fn column<R>(ui: &mut egui::Ui, max: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let w = max.min(ui.available_width());
+    let pad = ((ui.available_width() - w) / 2.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            add(ui)
+        })
+        .inner
+    })
+    .inner
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1460,7 +1539,7 @@ impl FemApp {
             }
         }
         let count = self.active_len();
-        let cell = self.store.perfil.celda.clamp(110.0, 320.0);
+        let objetivo = self.store.perfil.celda.clamp(110.0, 320.0);
         if count == 0 {
             let text = if self.tab == Tab::Feed {
                 if self.busy {
@@ -1480,8 +1559,8 @@ impl FemApp {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 text,
-                FontId::proportional(18.0),
-                Color32::GRAY,
+                FontId::proportional(24.0),
+                Color32::from_rgb(178, 174, 192),
             );
             ui.allocate_rect(rect, Sense::hover());
             if page_next {
@@ -1492,7 +1571,10 @@ impl FemApp {
             return;
         }
 
-        let cols = (((ui.available_width() + GAP) / (cell + GAP)) as usize).max(1);
+        // Cuadrícula justificada: las columnas se estiran para que cada fila
+        // llene el ancho de punta a punta (sin franjas negras al costado).
+        let avail = ui.available_width();
+        let cols = (((avail + GAP) / (objetivo + GAP)) as usize).max(1);
         let mut opened: Option<usize> = None;
         let mut saved: Option<usize> = None;
         let mut fav: Option<usize> = None;
@@ -1531,6 +1613,9 @@ impl FemApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // El ancho útil es el del interior del scroll (sin barra).
+                let inner = ui.available_width();
+                let cell = ((inner - GAP * (cols - 1) as f32) / cols as f32).max(40.0);
                 let rows = count.div_ceil(cols);
                 for row in 0..rows {
                     ui.horizontal(|ui| {
@@ -1864,75 +1949,163 @@ impl FemApp {
         let bg = self.bg;
         let area = ui.available_rect_before_wrap();
         ui.painter().rect_filled(area, 0.0, bg);
+        ui.allocate_rect(area, Sense::hover());
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(24.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("🌸 Bienvenida a FemHeaven")
-                            .size(32.0)
-                            .strong()
-                            .color(accent),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "paso {} de 3 · esto es solo la primera vez",
-                            self.ob_step + 1
-                        ))
-                        .weak(),
-                    );
-                    ui.add_space(18.0);
+                column(ui, 860.0, |ui| {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("🌸 Bienvenida a FemHeaven")
+                                .size(44.0)
+                                .strong()
+                                .color(accent),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("dime qué te gusta y lo pongo en tu tablero").size(20.0),
+                        );
+                        ui.add_space(22.0);
+                        // Puntos de progreso: ●●○
+                        ui.horizontal(|ui| {
+                            for i in 0..3 {
+                                let on = i <= self.ob_step;
+                                ui.label(
+                                    RichText::new(if on { "●" } else { "○" })
+                                        .size(20.0)
+                                        .color(if on { accent } else { Color32::DARK_GRAY }),
+                                );
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "paso {} de 3 · solo la primera vez",
+                                self.ob_step + 1
+                            ))
+                            .size(16.0)
+                            .weak(),
+                        );
+                    });
+                    ui.add_space(30.0);
 
                     match self.ob_step {
                         0 => self.welcome_paso_contenido(ui),
                         1 => self.welcome_paso_colores(ui),
                         _ => self.welcome_paso_ajustes(ui),
                     }
-                });
 
-                // Navegación.
-                ui.add_space(26.0);
-                ui.horizontal_centered(|ui| {
-                    if self.ob_step > 0 && ui.button("← atrás").clicked() {
-                        self.ob_step -= 1;
-                    }
-                    if self.ob_step < 2 && ui.button("siguiente →").clicked() {
-                        self.ob_step += 1;
-                    }
-                    if self.ob_step == 2 {
-                        let b = ui.add(
-                            egui::Button::new(RichText::new("entrar a FemHeaven 🌸").size(16.0))
-                                .fill(accent)
-                                .stroke(Stroke::new(1.5, Color32::WHITE)),
-                        );
-                        if b.clicked() {
-                            self.finish_welcome();
+                    // Navegación: botones con cuerpo.
+                    ui.add_space(36.0);
+                    ui.horizontal_centered(|ui| {
+                        if self.ob_step > 0 {
+                            let b = ui.add(
+                                egui::Button::new(RichText::new("← atrás").size(18.0))
+                                    .min_size(Vec2::new(150.0, 48.0)),
+                            );
+                            if b.clicked() {
+                                self.ob_step -= 1;
+                            }
                         }
-                    }
+                        if self.ob_step < 2 {
+                            let b = ui.add(
+                                egui::Button::new(RichText::new("siguiente →").size(18.0))
+                                    .min_size(Vec2::new(240.0, 48.0))
+                                    .fill(accent)
+                                    .stroke(Stroke::new(1.5, Color32::WHITE)),
+                            );
+                            if b.clicked() {
+                                self.ob_step += 1;
+                            }
+                        } else {
+                            let b = ui.add(
+                                egui::Button::new(
+                                    RichText::new("entrar a FemHeaven 🌸").size(19.0),
+                                )
+                                .min_size(Vec2::new(320.0, 52.0))
+                                .fill(accent)
+                                .stroke(Stroke::new(2.0, Color32::WHITE)),
+                            );
+                            if b.clicked() {
+                                self.finish_welcome();
+                            }
+                        }
+                    });
+                    ui.add_space(48.0);
                 });
-                ui.add_space(24.0);
             });
     }
 
     fn welcome_paso_contenido(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("¿qué te gusta ver?").size(22.0).strong());
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "elige las categorías que te llamen la atención — lo elegido NO limita \
-                 lo que puedes buscar; luego lo cambias en Ajustes",
-            )
-            .weak(),
-        );
-        ui.add_space(14.0);
+        let accent = self.accent;
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("¿qué te gusta ver?").size(30.0).strong());
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "elige las categorías que te llamen la atención — lo elegido NO limita \
+                     lo que puedes buscar; luego lo cambias en Perfil → Tu feed",
+                )
+                .size(16.0)
+                .weak(),
+            );
+        });
+        ui.add_space(22.0);
+
+        // Tablero de tarjetas-categoría (estilo Pinterest).
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            for (label, tag) in CATEGORIAS {
+            ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
+            for (emoji, label, tag) in CATEGORIAS {
                 let sel = self.ob_tags.iter().any(|t| t == tag);
-                if ui.selectable_label(sel, label).clicked() {
+                let size = Vec2::new(164.0, 96.0);
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                let fill = if sel {
+                    accent.gamma_multiply(0.22)
+                } else {
+                    card_bg()
+                };
+                ui.painter().rect_filled(rect, 14.0, fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    14.0,
+                    if sel {
+                        Stroke::new(2.5, accent)
+                    } else {
+                        card_stroke(accent)
+                    },
+                    StrokeKind::Outside,
+                );
+                ui.painter().text(
+                    rect.center() + Vec2::new(0.0, -14.0),
+                    Align2::CENTER_CENTER,
+                    emoji,
+                    FontId::proportional(30.0),
+                    Color32::WHITE,
+                );
+                ui.painter().text(
+                    rect.center() + Vec2::new(0.0, 24.0),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(17.0),
+                    if sel {
+                        accent
+                    } else {
+                        Color32::from_rgb(224, 220, 235)
+                    },
+                );
+                if sel {
+                    ui.painter().text(
+                        rect.right_top() + Vec2::new(-10.0, 6.0),
+                        Align2::RIGHT_TOP,
+                        "✓",
+                        FontId::proportional(18.0),
+                        accent,
+                    );
+                }
+                let resp = resp.on_hover_text(format!("tag: {tag}"));
+                if resp.clicked() {
                     if sel {
                         self.ob_tags.retain(|t| t != tag);
                     } else {
@@ -1941,41 +2114,86 @@ impl FemApp {
                 }
             }
         });
-        ui.add_space(16.0);
+
+        // Interruptor NSFW grande.
+        ui.add_space(24.0);
         let mut nsfw = self.store.perfil.contenido == Rating::Todo;
-        if ui
-            .checkbox(
-                &mut nsfw,
-                "ver contenido NSFW (la mayoría del contenido es para mayores)",
-            )
-            .changed()
-        {
-            self.store.perfil.contenido = if nsfw { Rating::Todo } else { Rating::Seguro };
-            self.store.save_perfil();
+        egui::Frame::new()
+            .fill(card_bg())
+            .corner_radius(14.0)
+            .inner_margin(egui::Margin::symmetric(20, 16))
+            .show(ui, |ui| {
+                let r = ui.checkbox(
+                    &mut nsfw,
+                    RichText::new("ver contenido NSFW — la mayoría del contenido es para mayores")
+                        .size(17.0),
+                );
+                if r.changed() {
+                    self.store.perfil.contenido = if nsfw { Rating::Todo } else { Rating::Seguro };
+                    self.store.save_perfil();
+                }
+            });
+        if !self.ob_tags.is_empty() {
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(format!("{} categorías elegidas", self.ob_tags.len()))
+                        .size(16.0)
+                        .color(accent),
+                );
+            });
         }
     }
 
     fn welcome_paso_colores(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("elige el color de la app")
-                .size(22.0)
-                .strong(),
-        );
-        ui.add_space(6.0);
-        ui.label(RichText::new("lo puedes cambiar luego en Ajustes → Tema").weak());
-        ui.add_space(14.0);
+        let accent = self.accent;
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("elige el color de la app")
+                    .size(30.0)
+                    .strong(),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("lo puedes cambiar luego en Perfil → Tema y ajustes")
+                    .size(16.0)
+                    .weak(),
+            );
+        });
+        ui.add_space(26.0);
+
+        // Círculos de color grandes.
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+            ui.spacing_mut().item_spacing = Vec2::new(16.0, 16.0);
             for (name, hex) in COLORES {
                 let sel = self.store.perfil.acento.eq_ignore_ascii_case(hex);
                 let col = parse_hex(hex);
-                let btn = ui.add(
-                    egui::Button::new(RichText::new(name).color(Color32::WHITE))
-                        .fill(col)
-                        .min_size(Vec2::new(84.0, 44.0))
-                        .selected(sel),
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(112.0, 118.0), Sense::click());
+                let c = rect.left_top() + Vec2::new(56.0, 46.0);
+                ui.painter().circle_filled(c, 40.0, col);
+                if sel {
+                    ui.painter()
+                        .circle_stroke(c, 44.0, Stroke::new(3.0, Color32::WHITE));
+                    ui.painter().text(
+                        c,
+                        Align2::CENTER_CENTER,
+                        "✓",
+                        FontId::proportional(26.0),
+                        Color32::WHITE,
+                    );
+                }
+                ui.painter().text(
+                    rect.left_top() + Vec2::new(56.0, 102.0),
+                    Align2::CENTER_BOTTOM,
+                    name,
+                    FontId::proportional(16.0),
+                    if sel {
+                        accent
+                    } else {
+                        Color32::from_rgb(214, 210, 228)
+                    },
                 );
-                if btn.clicked() {
+                if resp.clicked() {
                     self.store.perfil.acento = hex.to_string();
                     self.accent = col;
                     self.bg = bg_of(&self.store.perfil.fondo);
@@ -1984,66 +2202,116 @@ impl FemApp {
                 }
             }
         });
-        ui.add_space(16.0);
-        ui.label(RichText::new("fondo:").strong());
-        ui.horizontal(|ui| {
-            for fondo in ["oscuro", "medianoche", "negro"] {
-                let sel = self.store.perfil.fondo == fondo;
-                if ui.selectable_label(sel, fondo).clicked() {
-                    self.store.perfil.fondo = fondo.to_string();
-                    self.bg = bg_of(fondo);
-                    apply_theme(&self.ctx, self.accent, self.bg);
-                    self.store.save_perfil();
+
+        ui.add_space(26.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("fondo de la app").size(22.0).strong());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                for fondo in ["oscuro", "medianoche", "negro"] {
+                    let sel = self.store.perfil.fondo == fondo;
+                    let b = ui.add(
+                        egui::Button::new(RichText::new(fondo).size(17.0))
+                            .min_size(Vec2::new(150.0, 46.0))
+                            .selected(sel),
+                    );
+                    if b.clicked() {
+                        self.store.perfil.fondo = fondo.to_string();
+                        self.bg = bg_of(fondo);
+                        apply_theme(&self.ctx, self.accent, self.bg);
+                        self.store.save_perfil();
+                    }
                 }
-            }
+            });
         });
     }
 
     fn welcome_paso_ajustes(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("tu rincón, tus reglas").size(22.0).strong());
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label("nickname:");
-            let te = ui.add(
-                egui::TextEdit::singleline(&mut self.store.perfil.nickname)
-                    .hint_text("cómo te llamas…")
-                    .desired_width(240.0),
-            );
-            if te.changed() {
-                self.store.save_perfil();
-            }
+        let accent = self.accent;
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("tu rincón, tus reglas").size(30.0).strong());
         });
-        ui.horizontal(|ui| {
-            ui.label("fuente por defecto:");
-            let c = egui::ComboBox::from_id_salt("ob-src")
-                .selected_text(self.store.perfil.fuente.label())
-                .show_ui(ui, |ui| {
-                    for s in Source::ALL {
-                        ui.selectable_value(&mut self.store.perfil.fuente, s, s.label());
-                    }
-                });
-            if c.response.changed() {
-                self.store.save_perfil();
-            }
-        });
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new("¿hay algún artista que te encante? Su arte entrará en tu feed").weak(),
-        );
-        ui.horizontal(|ui| {
-            if !self.store.perfil.artistas.iter().any(|a| a == "tokifuji")
-                && ui.button("＋ tokifuji").clicked()
-            {
-                self.store.perfil.artistas.push("tokifuji".into());
-                self.store.save_perfil();
-            }
-            if !self.ob_tags.is_empty() {
+        ui.add_space(22.0);
+
+        egui::Frame::new()
+            .fill(card_bg())
+            .corner_radius(16.0)
+            .inner_margin(egui::Margin::symmetric(26, 24))
+            .show(ui, |ui| {
+                ui.set_width(520.0);
                 ui.label(
-                    RichText::new(format!("categorías elegidas: {}", self.ob_tags.join(", ")))
+                    RichText::new("¿cómo te llamas?")
+                        .size(22.0)
+                        .strong()
+                        .color(accent),
+                );
+                ui.add_space(8.0);
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut self.store.perfil.nickname)
+                        .hint_text("tu nickname…")
+                        .desired_width(360.0),
+                );
+                if te.changed() {
+                    self.store.save_perfil();
+                }
+                ui.add_space(18.0);
+
+                ui.label(
+                    RichText::new("fuente por defecto")
+                        .size(22.0)
+                        .strong()
+                        .color(accent),
+                );
+                ui.add_space(8.0);
+                let c = egui::ComboBox::from_id_salt("ob-src")
+                    .width(300.0)
+                    .selected_text(self.store.perfil.fuente.label())
+                    .show_ui(ui, |ui| {
+                        for s in Source::ALL {
+                            ui.selectable_value(&mut self.store.perfil.fuente, s, s.label());
+                        }
+                    });
+                if c.response.changed() {
+                    self.store.save_perfil();
+                }
+                ui.add_space(18.0);
+
+                ui.label(
+                    RichText::new("¿algún artista que te encante?")
+                        .size(22.0)
+                        .strong()
+                        .color(accent),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("su arte entrará siempre en tu Feed")
+                        .size(16.0)
                         .weak(),
                 );
-            }
-        });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if !self.store.perfil.artistas.iter().any(|a| a == "tokifuji")
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("＋ tokifuji").size(17.0))
+                                    .min_size(Vec2::new(150.0, 46.0))
+                                    .fill(accent)
+                                    .stroke(Stroke::new(1.5, Color32::WHITE)),
+                            )
+                            .clicked()
+                    {
+                        self.store.perfil.artistas.push("tokifuji".into());
+                        self.store.save_perfil();
+                    }
+                    if !self.ob_tags.is_empty() {
+                        ui.label(
+                            RichText::new(format!("categorías: {}", self.ob_tags.join(", ")))
+                                .size(15.0)
+                                .weak(),
+                        );
+                    }
+                });
+            });
     }
 
     fn finish_welcome(&mut self) {
