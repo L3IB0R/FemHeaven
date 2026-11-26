@@ -216,6 +216,15 @@ impl Tab {
     }
 }
 
+/// ¿Hay que cerrar el visor al reconstruir la lista de favoritas?
+///
+/// Solo cuando se miran favoritas: allí `idx` es una posición de `fav_posts`.
+/// En Galería/Feed/Perfil `view_idx` apunta a otra lista distinta, y tratarlo
+/// como favorita cerraba el visor al pulsar F (v0.4).
+fn cierra_visores_fav(tab: Tab, view_idx: Option<usize>, fav_len: usize) -> bool {
+    tab == Tab::Favoritas && view_idx.is_some_and(|idx| idx >= fav_len)
+}
+
 struct Tex {
     handle: egui::TextureHandle,
     w: usize,
@@ -687,6 +696,15 @@ impl FemApp {
         self.active_list().len()
     }
 
+    /// ¿Hay que cerrar el visor tras reconstruir `fav_posts`?
+    ///
+    /// Solo en la pesteña Favoritas: en las demás pestañas `view_idx` apunta a
+    /// OTRA lista (los posts de la galería), y reajustarlo aquí expulsaba del
+    /// visor al pulsar F (v0.4).
+    fn debe_cerrar_visores(&self) -> bool {
+        cierra_visores_fav(self.tab, self.view_idx, self.fav_posts.len())
+    }
+
     fn rebuild_fav_posts(&mut self) {
         let filtro = self.coleccion_activa.clone();
         let cols = &self.store.colecciones;
@@ -703,9 +721,10 @@ impl FemApp {
             })
             .map(favorita_to_post)
             .collect();
-        if let Some(idx) = self.view_idx
-            && idx >= self.fav_posts.len()
-        {
+        // El visor de favoritas se regula con su propia lista: si al quitar
+        // una se queda sin sitio, se cierra. En las demás pestañas `view_idx`
+        // apunta a OTRA lista (los posts de la galería), así que no toca.
+        if self.debe_cerrar_visores() {
             self.close_viewer();
         }
     }
@@ -1676,8 +1695,7 @@ impl FemApp {
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(cell, cell), Sense::click());
                             let p = &self.active_list()[idx];
-                            let is_fav =
-                                self.store.find_favorita(p.fuente, p.id).is_some();
+                            let is_fav = self.store.find_favorita(p.fuente, p.id).is_some();
                             paint_cell(
                                 ui,
                                 rect,
@@ -1697,17 +1715,9 @@ impl FemApp {
                             if idx == focus && scroll_now {
                                 resp.scroll_to_me(Some(Align::Center));
                             }
-                            let tags_short: String = p.tags.chars().take(150).collect();
-                            let dims = if p.width > 0 && p.height > 0 {
-                                format!(" · {}x{}", p.width, p.height)
-                            } else {
-                                String::new()
-                            };
-                            resp.on_hover_text(format!(
-                                "#{id} · {score} pts{dims}\n{tags_short}\n\nclic: abrir · clic der: guardar · F: favorita",
-                                id = p.id,
-                                score = p.score,
-                            ));
+                            // Sin tooltip al pasar el mouse: tapaba otras
+                            // imágenes. La info vive en el HUD del visor y en
+                            // la barra de estado.
                         }
                     });
                 }
@@ -3183,5 +3193,31 @@ impl eframe::App for FemApp {
             _ if self.view_idx.is_some() => self.draw_viewer(ui),
             _ => self.draw_grid(ui),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// El visor solo se cierra solo en Favoritas: fuera de ahí `view_idx`
+    /// apunta a la lista de la galería y F no debe expulsar (v0.4).
+    #[test]
+    fn favorita_no_expulsa_del_visor() {
+        // En Galería, visor en la imagen 7 con 3 favoritas: NO se cierra.
+        assert!(!cierra_visores_fav(Tab::Galeria, Some(7), 3));
+        // Ídem en Feed y Perfil.
+        assert!(!cierra_visores_fav(Tab::Feed, Some(7), 3));
+        assert!(!cierra_visores_fav(Tab::Perfil, Some(7), 3));
+
+        // En Favoritas: la posición 7 con solo 3 favoritas ya no existe → se cierra.
+        assert!(cierra_visores_fav(Tab::Favoritas, Some(7), 3));
+        // En Favoritas con sitio suficiente: se queda abierto.
+        assert!(!cierra_visores_fav(Tab::Favoritas, Some(2), 3));
+        // Sin visor abierto: nada que cerrar, en ninguna pestaña.
+        assert!(!cierra_visores_fav(Tab::Favoritas, None, 0));
+        assert!(!cierra_visores_fav(Tab::Galeria, None, 0));
+        // Favoritas vacío con visor abierto: se cierra.
+        assert!(cierra_visores_fav(Tab::Favoritas, Some(0), 0));
     }
 }
