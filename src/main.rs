@@ -10,6 +10,7 @@ mod app;
 mod booru;
 mod data;
 mod jobs;
+mod video;
 
 use anyhow::Result;
 use eframe::egui;

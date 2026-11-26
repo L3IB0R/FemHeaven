@@ -53,12 +53,6 @@ pub enum ViewJob {
         url: String,
         base: String,
     },
-    /// Extrae el primer fotograma de un vídeo con ffmpeg (vista previa).
-    VideoFrame {
-        gen_id: u64,
-        id: u64,
-        url: String,
-    },
     /// Exporta una favorita con el ratio y la resolución elegidos.
     Export {
         from: String,
@@ -107,12 +101,6 @@ pub enum Msg {
     Avatar {
         path: String,
     },
-    /// Fotograma extraído de un vídeo para la vista previa del visor.
-    Frame {
-        gen_id: u64,
-        id: u64,
-        image: image::RgbaImage,
-    },
     /// Resultado de exportar una favorita (mensaje para la barra de estado).
     Export {
         msg: String,
@@ -124,7 +112,7 @@ pub enum Msg {
     },
 }
 
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -136,7 +124,7 @@ fn cache_dir() -> PathBuf {
     base.join("femheaven")
 }
 
-fn fnv64(url: &str) -> u64 {
+pub fn fnv64(url: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in url.as_bytes() {
         h ^= *b as u64;
@@ -524,22 +512,6 @@ pub fn spawn_view_thread(
                     }
                     ctx.request_repaint();
                 }
-                ViewJob::VideoFrame { gen_id, id, url } => {
-                    let res =
-                        video_frame(&agent, &url).map(|image| Msg::Frame { gen_id, id, image });
-                    match res {
-                        Ok(msg) => {
-                            let _ = tx.send(msg);
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Msg::Fail {
-                                gen_id,
-                                msg: format!("vídeo #{id}: {e:#}"),
-                            });
-                        }
-                    }
-                    ctx.request_repaint();
-                }
                 ViewJob::Export {
                     from,
                     ratio,
@@ -598,34 +570,6 @@ fn send_view_result(tx: &Sender<Msg>, gen_id: u64, res: Result<Msg>) {
             });
         }
     }
-}
-
-/// Descarga un vídeo (si hace falta) y extrae su primer fotograma con ffmpeg.
-/// El fotograma queda cacheado como `.frame.jpg` para volver a verlo al vuelo.
-fn video_frame(agent: &ureq::Agent, url: &str) -> Result<image::RgbaImage> {
-    let key = format!("{:016x}", fnv64(url));
-    let dir = cache_dir();
-    std::fs::create_dir_all(&dir).context("no pude crear la caché")?;
-    let out = dir.join(format!("{key}.frame.jpg"));
-    if !out.exists() {
-        let bytes = fetch_bytes(agent, url, true)?;
-        let src = dir.join(format!("{key}.vid"));
-        std::fs::write(&src, &bytes).context("no pude escribir el vídeo temporal")?;
-        let run = std::process::Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "error"])
-            .arg("-i")
-            .arg(&src)
-            .args(["-frames:v", "1", "-q:v", "3"])
-            .arg(&out)
-            .output();
-        let _ = std::fs::remove_file(&src);
-        let ok = matches!(&run, Ok(o) if o.status.success()) && out.exists();
-        if !ok {
-            anyhow::bail!("ffmpeg no pudo extraer un fotograma (¿está instalado?)");
-        }
-    }
-    let b = std::fs::read(&out).context("leyendo el fotograma")?;
-    decode_capped(&b, 4096)
 }
 
 pub fn selftest() -> Result<()> {

@@ -1244,8 +1244,10 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "bytemuck",
  "eframe",
  "image",
+ "libc",
  "serde",
  "serde_json",
  "ureq",

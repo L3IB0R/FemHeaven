@@ -281,6 +281,10 @@ pub struct FemApp {
     full_id: Option<u64>,
     full_loading: bool,
     full_bytes: Option<Vec<u8>>,
+    /// Reproductor interno: el vídeo se ve DENTRO de la app.
+    video: Option<crate::video::Reproductor>,
+    /// Menú «⋯» del visor (solo para vídeos).
+    menu_video: bool,
 
     avatar: Option<Tex>,
     status: String,
@@ -291,6 +295,12 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Segundos → `mm:ss` (para los tiempos del reproductor).
+fn mmss(s: f32) -> String {
+    let s = s.max(0.0);
+    format!("{:02}:{:02}", (s / 60.0) as u64, (s % 60.0) as u64)
 }
 
 fn favorita_to_post(f: &Favorita) -> Post {
@@ -386,6 +396,8 @@ impl FemApp {
             full_id: None,
             full_loading: false,
             full_bytes: None,
+            video: None,
+            menu_video: false,
             avatar: None,
             status: String::from("FemHeaven lista"),
         };
@@ -631,20 +643,6 @@ impl FemApp {
                     Ok(()) => self.status = "foto de perfil guardada".into(),
                     Err(e) => self.status = format!("avatar: {e:#}"),
                 },
-                Msg::Frame { gen_id, id, image }
-                    if gen_id == self.gen_id && self.full_id == Some(id) =>
-                {
-                    let (w, h) = (image.width() as usize, image.height() as usize);
-                    let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], image.as_raw());
-                    let handle = self.ctx.load_texture(
-                        format!("frame-{id}"),
-                        ci,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.full = Some(Tex { handle, w, h });
-                    self.full_loading = false;
-                    self.status = format!("vídeo #{id} — pulsa ▶ para reproducir");
-                }
                 Msg::Export { msg } => {
                     if msg.starts_with("exportada: ") {
                         self.store.perfil.stats.exportadas += 1;
@@ -900,6 +898,9 @@ impl FemApp {
     // ---------- visor ----------
 
     fn show_post(&mut self, idx: usize) {
+        // Un vídeo sonoro de antes: se corta al cambiar de post.
+        self.detener_video();
+        self.menu_video = false;
         self.view_idx = Some(idx);
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
@@ -914,16 +915,8 @@ impl FemApp {
         self.store.perfil.stats.vistas += 1;
         self.store.save_perfil();
         if p.is_video {
-            // Vista previa: primer fotograma vía ffmpeg; el botón «reproducir»
-            // lanza mpv con sonido sobre el archivo original.
-            self.full_loading = true;
-            self.status = format!("preparando vídeo #{}…", p.id);
-            let job = ViewJob::VideoFrame {
-                gen_id: self.gen_id,
-                id: p.id,
-                url: p.view.clone(),
-            };
-            let _ = self.tx_view.send(job);
+            // El vídeo se reproduce DENTRO de la aplicación (sin ventanas).
+            self.iniciar_video(&p);
             return;
         }
         if p.view.is_empty() {
@@ -951,6 +944,8 @@ impl FemApp {
     }
 
     fn close_viewer(&mut self) {
+        self.detener_video();
+        self.menu_video = false;
         self.view_idx = None;
         self.full = None;
         self.full_bytes = None;
@@ -1041,33 +1036,48 @@ impl FemApp {
 
     // ---------- vídeo ----------
 
-    /// Reproduce el vídeo con mpv (con sonido); si no está, con ffplay.
-    fn play_video(&mut self, p: &Post) {
-        let url = p.save_url();
+    /// Arranca la reproducción **dentro** de la app (sin ventanas externas).
+    fn iniciar_video(&mut self, p: &Post) {
+        let url = p.save_url().to_string();
         if url.is_empty() {
             self.status = "este vídeo no tiene archivo".into();
             return;
         }
-        let mpv_ok = std::process::Command::new("mpv")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        let launched = if mpv_ok {
-            std::process::Command::new("mpv")
-                .args(["--no-terminal", "--title=FemHeaven"])
-                .arg(url)
-                .spawn()
-                .map(|_| "mpv")
-        } else {
-            std::process::Command::new("ffplay")
-                .args(["-autoexit", "-window_title", "FemHeaven"])
-                .arg(url)
-                .spawn()
-                .map(|_| "ffplay")
-        };
-        self.status = match launched {
-            Ok(player) => format!("reproduciendo #{} en {player}…", p.id),
-            Err(e) => format!("no pude reproducir (¿instalas mpv?): {e}"),
+        // El vídeo se reproduce DENTRO de la aplicación (sin ventanas).
+        self.status = format!("preparando vídeo #{}…", p.id);
+        self.video = Some(crate::video::Reproductor::arrancar(
+            p.id,
+            self.agent.clone(),
+            url,
+            self.ctx.clone(),
+        ));
+    }
+
+    /// Corta el vídeo interno (al cerrar el visor o cambiar de post).
+    fn detener_video(&mut self) {
+        if self.video.take().is_some() {
+            self.status = "vídeo detenido".into();
+        }
+    }
+
+    /// Abre el vídeo **fuera** de FemHeaven, a petición (menú «⋯»):
+    /// el reproductor por defecto del sistema (xdg-open), con mpv o ffplay
+    /// como respaldo. `prog` vacío = el predeterminado del sistema.
+    fn abrir_fuera(&mut self, p: &Post, prog: &str) {
+        let ruta = self
+            .video
+            .as_ref()
+            .and_then(|v| v.local())
+            .map(|r| r.display().to_string())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| p.save_url().to_string());
+        if ruta.is_empty() {
+            self.status = "este vídeo no tiene archivo".into();
+            return;
+        }
+        self.status = match crate::video::abrir_con(&ruta, prog) {
+            Ok(quien) => format!("abriendo #{} con {quien}…", p.id),
+            Err(e) => format!("no pude abrirlo fuera: {e:#}"),
         };
     }
 
@@ -1550,7 +1560,7 @@ impl FemApp {
                         .map(|p| p.is_video)
                         .unwrap_or(false);
                     if is_vid {
-                        "Espacio ▶ reproducir · ← → imagen · rueda zoom · F favorita · Esc vuelve"
+                        "Espacio pausa · clic en la barra salta · ⋯ abrir fuera · ← → imagen · Esc vuelve"
                     } else {
                         "← → imagen · rueda zoom · F favorita · S guardar · Esc vuelve"
                     }
@@ -1733,13 +1743,46 @@ impl FemApp {
         let p = self.active_list()[idx].clone();
         let n = self.active_len();
 
+        // Vídeo interno: trae fotogramas, avanza el reloj y descarta restos
+        // de otro clip que se haya quedado vivo.
+        if !self.video.as_ref().is_some_and(|v| v.id == p.id) {
+            self.video = None;
+        }
+        let ctx = self.ctx.clone();
+        if let Some(v) = &mut self.video {
+            v.pump(&ctx);
+            v.tick();
+        }
+
         let area = ui.available_rect_before_wrap();
         ui.painter()
             .rect_filled(area, 0.0, Color32::from_rgb(6, 6, 9));
         let resp = ui.allocate_rect(area, Sense::click_and_drag());
 
-        // imagen
-        if let Some(t) = &self.full {
+        // imagen (o fotograma del vídeo, que se pinta igual)
+        if p.is_video
+            && let Some(v) = &self.video
+            && let Some(t) = &v.tex
+        {
+            let (w, h) = (v.w as f32, v.h as f32);
+            if w > 0.0 && h > 0.0 {
+                let fit = (area.width() / w).min(area.height() / h) * 0.90;
+                let s = fit * self.zoom;
+                let size = Vec2::new(w * s, h * s);
+                let r = Rect::from_center_size(area.center() + self.pan, size);
+                ui.painter().rect_filled(
+                    r.translate(Vec2::new(4.0, 4.0)),
+                    6.0,
+                    Color32::from_black_alpha(110),
+                );
+                ui.painter().image(
+                    t.id(),
+                    r,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        } else if let Some(t) = &self.full {
             let (w, h) = (t.w as f32, t.h as f32);
             if w > 0.0 && h > 0.0 {
                 let fit = (area.width() / w).min(area.height() / h) * 0.94;
@@ -1759,28 +1802,22 @@ impl FemApp {
                 );
             }
         } else if p.is_video {
-            if self.full_loading {
-                let sp = Rect::from_center_size(
-                    area.center() + Vec2::new(0.0, -24.0),
-                    Vec2::splat(24.0),
-                );
-                ui.put(sp, egui::Spinner::new());
-                ui.painter().text(
-                    area.center() + Vec2::new(0.0, 20.0),
-                    Align2::CENTER_CENTER,
-                    "preparando el vídeo…",
-                    FontId::proportional(16.0),
-                    Color32::GRAY,
-                );
-            } else {
-                ui.painter().text(
-                    area.center(),
-                    Align2::CENTER_CENTER,
-                    "[ vídeo ]",
-                    FontId::proportional(22.0),
-                    Color32::GRAY,
-                );
-            }
+            let sp =
+                Rect::from_center_size(area.center() + Vec2::new(0.0, -24.0), Vec2::splat(24.0));
+            ui.put(sp, egui::Spinner::new());
+            let estado = self
+                .video
+                .as_ref()
+                .map(|v| v.estado.clone())
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| "preparando el vídeo…".into());
+            ui.painter().text(
+                area.center() + Vec2::new(0.0, 20.0),
+                Align2::CENTER_CENTER,
+                estado,
+                FontId::proportional(16.0),
+                Color32::GRAY,
+            );
         } else if self.full_loading {
             let sp =
                 Rect::from_center_size(area.center() + Vec2::new(0.0, -24.0), Vec2::splat(24.0));
@@ -1802,17 +1839,107 @@ impl FemApp {
             );
         }
 
-        // Botón de reproducción para vídeos (mpv con sonido).
-        let mut play = false;
+        // Controles del vídeo interno: barra con play/pausa, seek y mute.
+        let mut toggle = false;
+        let mut mute_click = false;
+        let mut seek_to: Option<f32> = None;
         if p.is_video {
-            let r = Rect::from_center_size(area.center(), Vec2::new(258.0, 44.0));
-            let btn = ui.put(
-                r,
-                egui::Button::new(RichText::new("▶  reproducir con sonido").size(16.0))
-                    .fill(Color32::from_black_alpha(190))
-                    .stroke(Stroke::new(1.5, self.accent)),
+            let (dur, pos, playing, muted) = match &self.video {
+                Some(v) => (v.dur, v.pos, v.playing, v.muted),
+                None => (0.0, 0.0, false, false),
+            };
+            let ctl_h = 46.0;
+            let ctl = Rect::from_min_size(
+                Pos2::new(area.left(), area.bottom() - 24.0 - ctl_h),
+                Vec2::new(area.width(), ctl_h),
             );
-            play = btn.clicked();
+            ui.painter()
+                .rect_filled(ctl, 0.0, Color32::from_black_alpha(200));
+
+            // ▶ / ⏸
+            let r = Rect::from_min_size(
+                Pos2::new(ctl.left() + 10.0, ctl.top() + 7.0),
+                Vec2::new(96.0, 32.0),
+            );
+            let icon = if playing { "⏸  pausa" } else { "▶  play" };
+            let b = ui.put(
+                r,
+                egui::Button::new(RichText::new(icon).size(15.0))
+                    .fill(Color32::from_black_alpha(120))
+                    .stroke(Stroke::new(1.0, self.accent)),
+            );
+            toggle = b.clicked();
+
+            // 🔇 / 🔊
+            let r = Rect::from_min_size(
+                Pos2::new(ctl.left() + 116.0, ctl.top() + 7.0),
+                Vec2::new(44.0, 32.0),
+            );
+            let icon = if muted { "🔇" } else { "🔊" };
+            let b = ui.put(
+                r,
+                egui::Button::new(RichText::new(icon).size(16.0))
+                    .fill(Color32::from_black_alpha(120))
+                    .stroke(Stroke::new(1.0, self.accent)),
+            );
+            mute_click = b.clicked();
+
+            // Barra de posición (clicable para saltar).
+            let bar = Rect::from_min_max(
+                Pos2::new(ctl.left() + 172.0, ctl.center().y - 5.0),
+                Pos2::new(ctl.right() - 118.0, ctl.center().y + 5.0),
+            );
+            ui.painter()
+                .rect_filled(bar, 5.0, Color32::from_white_alpha(45));
+            let frac = if dur > 0.0 {
+                (pos / dur).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if frac > 0.0 {
+                let fill = Rect::from_min_max(
+                    bar.min,
+                    Pos2::new(bar.left() + bar.width() * frac, bar.max.y),
+                );
+                ui.painter().rect_filled(fill, 5.0, self.accent);
+            }
+            let b = ui.allocate_rect(bar, Sense::click());
+            if b.clicked()
+                && let Some(pt) = b.interact_pointer_pos()
+                && dur > 0.0
+            {
+                let f = ((pt.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+                seek_to = Some(f * dur);
+            }
+
+            // tiempos
+            let t = format!(
+                "{} / {}",
+                mmss(pos),
+                if dur > 0.0 { mmss(dur) } else { "--:--".into() }
+            );
+            ui.painter().text(
+                Pos2::new(bar.right() + 12.0, ctl.center().y),
+                Align2::LEFT_CENTER,
+                t,
+                FontId::proportional(15.0),
+                Color32::WHITE,
+            );
+
+            // «⋯»: abrir fuera (solo vídeos).
+            let r = Rect::from_min_size(
+                Pos2::new(ctl.right() - 96.0, ctl.top() + 7.0),
+                Vec2::new(86.0, 32.0),
+            );
+            let b = ui.put(
+                r,
+                egui::Button::new(RichText::new("⋯  fuera").size(15.0))
+                    .fill(Color32::from_black_alpha(120))
+                    .stroke(Stroke::new(1.0, self.accent)),
+            );
+            if b.clicked() {
+                self.menu_video = !self.menu_video;
+            }
         }
 
         // Exportar: solo desde favoritas (nunca fuera del perfil).
@@ -1855,7 +1982,7 @@ impl FemApp {
                 self.zoom = (self.zoom * 0.8).clamp(0.1, 16.0);
             }
             if p.is_video && ui.input(|i| i.key_pressed(Key::Space)) {
-                play = true;
+                toggle = true;
             }
             if ui.input(|i| i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus)) {
                 self.zoom = (self.zoom * 1.25).clamp(0.1, 16.0);
@@ -1879,8 +2006,16 @@ impl FemApp {
         if resp.dragged() {
             self.pan += resp.drag_delta();
         }
-        if play {
-            self.play_video(&p);
+        if let Some(t) = seek_to
+            && let Some(v) = &mut self.video
+        {
+            v.buscar(t);
+        }
+        if mute_click && let Some(v) = &mut self.video {
+            v.set_muted(!v.muted);
+        }
+        if toggle && let Some(v) = &mut self.video {
+            v.play_pause();
         }
         if export_now {
             self.export_fav(idx);
@@ -1920,6 +2055,64 @@ impl FemApp {
                 FontId::proportional(12.0),
                 self.accent,
             );
+        }
+
+        // Menú «⋯ fuera»: abrir el vídeo con otro reproductor (solo vídeos).
+        if p.is_video && self.menu_video {
+            let mut cerrar = false;
+            let mut con: Option<&str> = None;
+            let popup = egui::Area::new(egui::Id::unique("fh_menu_fuera"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::new(area.right() - 320.0, area.bottom() - 268.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(26, 24, 36))
+                        .stroke(Stroke::new(1.5, self.accent))
+                        .corner_radius(14.0)
+                        .inner_margin(egui::Margin::symmetric(16, 14))
+                        .show(ui, |ui| {
+                            ui.set_min_width(288.0);
+                            ui.label(
+                                RichText::new("abrir fuera de FemHeaven")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(self.accent),
+                            );
+                            ui.add_space(8.0);
+                            for (et, prog) in [
+                                ("reproductor por defecto", ""),
+                                ("mpv", "mpv"),
+                                ("ffplay", "ffplay"),
+                            ] {
+                                let b = ui.add(
+                                    egui::Button::new(RichText::new(et).size(15.0))
+                                        .min_size(Vec2::new(256.0, 38.0)),
+                                );
+                                if b.clicked() {
+                                    con = Some(prog);
+                                    cerrar = true;
+                                }
+                            }
+                        });
+                });
+            if !cerrar
+                && ui.input(|i| i.pointer.any_pressed())
+                && let Some(pt) = ui.input(|i| i.pointer.interact_pos())
+                && !popup.response.rect.contains(pt)
+            {
+                cerrar = true;
+            }
+            if let Some(prog) = con {
+                self.abrir_fuera(&p, prog);
+            }
+            if cerrar {
+                self.menu_video = false;
+            }
+        }
+
+        // Fotogramas en marcha: vuelve a pintar en cuanto llegue el siguiente.
+        if self.video.as_ref().is_some_and(|v| v.playing) {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
     }
 
