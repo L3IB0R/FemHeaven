@@ -170,6 +170,8 @@ pub struct Perfil {
     pub min_score: i64,
     pub ocultar_videos: bool,
     pub excluir: String,
+    /// El bloque de filtros/búsqueda de la barra superior está plegado.
+    pub filtros_ocultos: bool,
     /// Estadísticas de uso.
     pub stats: Stats,
 }
@@ -194,6 +196,7 @@ impl Default for Perfil {
             min_score: 0,
             ocultar_videos: false,
             excluir: String::new(),
+            filtros_ocultos: false,
             stats: Stats::default(),
         }
     }
@@ -509,4 +512,26 @@ pub fn selftest() -> Result<()> {
 
     println!("datos: perfil, favoritas, historial, gustos y colecciones OK");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// El perfil guardado en v0.4 no traía `filtros_ocultos`: al cargarlo,
+    /// los filtros deben aparecer desplegados (el valor por defecto).
+    #[test]
+    fn perfil_viejo_con_filtros_visibles() {
+        let viejo = r#"{"nickname":"akaomi","fuente":"Danbooru"}"#;
+        let p: Perfil = serde_json::from_str(viejo).expect("un perfil v0.4 sigue cargando");
+        assert!(
+            !p.filtros_ocultos,
+            "los filtros nuevos se ven desplegados por defecto"
+        );
+        // Y el campo nuevo se serializa sin perder nada.
+        let texto = serde_json::to_string(&p).unwrap();
+        assert!(texto.contains("filtros_ocultos"));
+        let otra: Perfil = serde_json::from_str(&texto).unwrap();
+        assert!(!otra.filtros_ocultos);
+    }
 }

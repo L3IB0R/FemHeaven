@@ -294,6 +294,10 @@ pub struct FemApp {
     video: Option<crate::video::Reproductor>,
     /// Menú «⋯» del visor (solo para vídeos).
     menu_video: bool,
+    /// Pantalla completa: sin barras ni menús, solo el contenido.
+    fullscreen: bool,
+    /// Último comando de pantalla completa enviado (para esperar al backend).
+    fs_cmd_t0: Option<Instant>,
 
     avatar: Option<Tex>,
     status: String,
@@ -407,6 +411,8 @@ impl FemApp {
             full_bytes: None,
             video: None,
             menu_video: false,
+            fullscreen: false,
+            fs_cmd_t0: None,
             avatar: None,
             status: String::from("FemHeaven lista"),
         };
@@ -974,6 +980,14 @@ impl FemApp {
         self.pan = Vec2::ZERO;
     }
 
+    /// Pide a la ventana entrar o salir de pantalla completa y anota cuándo,
+    /// para no re-sincronizar mientras el backend aún no confirma.
+    fn pedir_fullscreen(&mut self, ui: &egui::Ui) {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        self.fs_cmd_t0 = Some(Instant::now());
+    }
+
     // ---------- vídeo ----------
 
     /// Exporta una favorita con los ajustes del perfil (ratio + resolución).
@@ -1193,6 +1207,24 @@ impl FemApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                // Pantalla completa: el contenido manda, sin barras.
+                if ui
+                    .button(RichText::new("⛶").strong())
+                    .on_hover_text("pantalla completa (F11)")
+                    .clicked()
+                {
+                    self.fullscreen = true;
+                    self.pedir_fullscreen(ui);
+                }
+                // Plegar/mostrar el bloque de filtros (solo vive en Galería).
+                if self.tab == Tab::Galeria {
+                    let oculto = self.store.perfil.filtros_ocultos;
+                    let texto = if oculto { "▸ filtros" } else { "▾ filtros" };
+                    if ui.button(texto).clicked() {
+                        self.store.perfil.filtros_ocultos = !oculto;
+                        self.store.save_perfil();
+                    }
+                }
                 let favs = self.store.favoritas.len();
                 ui.label(
                     RichText::new(format!("♥ {favs}"))
@@ -1206,6 +1238,11 @@ impl FemApp {
             if self.tab == Tab::Favoritas {
                 self.fav_toolbar(ui);
             }
+            return;
+        }
+        // Plegado: el bloque de filtros desaparece y la cuadrícula gana
+        // toda esa altura (modo lectura de cómics, etc.).
+        if self.store.perfil.filtros_ocultos {
             return;
         }
         let mut te_has_focus = false;
@@ -3161,6 +3198,34 @@ impl eframe::App for FemApp {
             Fase::Normal => {}
         }
 
+        // F11: pantalla completa. El estado real de la ventana se vigila por
+        // si el gestor de ventanas la sale por su cuenta (p. ej. super+f);
+        // la comprobación espera 500 ms desde el último comando para no
+        // pelearse con el retraso de un frame del backend.
+        if ui.input(|i| i.key_pressed(Key::F11)) {
+            self.fullscreen = !self.fullscreen;
+            self.pedir_fullscreen(ui);
+        }
+        // Esc también sale, pero solo si no hay visor: con visor abierto,
+        // Esc sigue cerrando la imagen (y luego el segundo Esc sale).
+        if self.fullscreen && self.view_idx.is_none() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.fullscreen = false;
+            self.pedir_fullscreen(ui);
+        }
+        let recien = self
+            .fs_cmd_t0
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        if !recien {
+            let real = ui.input(|i| i.viewport().fullscreen.unwrap_or(self.fullscreen));
+            if real != self.fullscreen {
+                self.fullscreen = real;
+                if !real {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+            }
+        }
+
         // Pase de diapositivas sobre las favoritas.
         if let Some(next) = self.slide_next {
             if self.tab == Tab::Favoritas {
@@ -3186,13 +3251,38 @@ impl eframe::App for FemApp {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
 
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("bottom").show(ui, |ui| self.status_bar(ui));
+        // En pantalla completa no hay barras: solo el contenido.
+        if !self.fullscreen {
+            egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+            egui::Panel::bottom("bottom").show(ui, |ui| self.status_bar(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Perfil => self.draw_profile(ui),
             _ if self.view_idx.is_some() => self.draw_viewer(ui),
             _ => self.draw_grid(ui),
         });
+
+        // Botón flotante para salir de pantalla completa (el ratón no tiene
+        // otra manera: F11 también sale, pero no siempre está a mano).
+        if self.fullscreen {
+            let mut salir = false;
+            egui::Area::new(egui::Id::unique("fh_fs_salir"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            if ui.button(RichText::new("✕ salir (F11)").small()).clicked() {
+                                salir = true;
+                            }
+                        });
+                });
+            if salir {
+                self.fullscreen = false;
+                self.pedir_fullscreen(ui);
+            }
+        }
     }
 }
 
