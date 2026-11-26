@@ -45,9 +45,21 @@ La pestaña **Feed** mezcla en ronda tus **categorías** y **artistas**
 
 ## Vídeos
 
-Los `webm`/`mp4` que se cuelan en los resultados muestran su **primer
-fotograma** en el visor (ffmpeg) y se reproducen con **mpv con sonido**
-(`Espacio` o el botón ▶; si no hay mpv, usa ffplay).
+Los `webm`/`mp4` que se cuelan en los resultados se reproducen **dentro de
+la propia aplicación**: ffmpeg decodifica el archivo a ritmo real y cada
+fotograma se sube a una textura de egui, mientras el sonido lo pone un
+reproductor **sin ventana** (mpv `--no-video`, o ffplay `-nodisp` si no hay
+mpv). Sin ventanas que se cuelen encima.
+
+En el visor de un vídeo:
+
+- `Espacio` o el botón ▶ — pausa / reanuda · botón de mute.
+- **Barra de progreso** — clic en cualquier punto para saltar, con el
+  tiempo en `mm:ss`.
+- `⋯` — abrirlo **fuera** de la app: reproductor por defecto del sistema,
+  mpv o ffplay (el botón solo aparece en los vídeos).
+- Al cerrar la app o cambiar de imagen, ffmpeg y el reproductor de audio
+  mueren con ella: nunca queda nada sonando en segundo plano.
 
 ## Tus datos: `~/FemHeavenData/`
 
@@ -107,7 +119,9 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - rueda del ratón — zoom · arrastrar — mover
 - `+` `-` — zoom · `0` / `r` — reset
 - `F` — favorita · `S` — guardar la imagen
-- `Espacio` — reproducir vídeo (si lo es) · `Esc` — volver
+- `Espacio` — pausa / reproducir el vídeo · clic en la barra — saltar
+- `⋯` — abrir el vídeo fuera (reproductor del sistema / mpv / ffplay)
+- `Esc` — volver
 
 ## Estado
 
@@ -120,3 +134,10 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - [x] M6 — vídeos con fotograma y mpv, feed personalizado
 - [x] M7 — splash + bienvenida única, exportación 9:16, colecciones,
       slideshow, tema, estadísticas y búsqueda avanzada
+- [x] M14+M15 — escala tipográfica global, tarjetas y aire, cuadrícula
+      justificada sin franjas y bienvenida con 24 categorías
+- [x] M16 — perfil en columna centrada: cabecera con avatar grande, stats
+      en píldoras y cada bloque en su tarjeta
+- [x] M17 — el vídeo se reproduce **dentro** de la app (ffmpeg + audio sin
+      ventana) con controles en el visor y apertura externa opcional
+- [x] M18 — v0.4: README, versión 0.4.0 y release
