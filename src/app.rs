@@ -248,7 +248,7 @@ pub struct FemApp {
     page: usize,
     posts: Vec<Post>,
     busy: bool,
-    thumbs: HashMap<u64, Tex>,
+    thumbs: HashMap<(Source, u64), Tex>,
     fav_posts: Vec<Post>,
     /// Generación y resultados del feed personalizado.
     feed_gen: u64,
@@ -287,7 +287,7 @@ pub struct FemApp {
     zoom: f32,
     pan: Vec2,
     full: Option<Tex>,
-    full_id: Option<u64>,
+    full_id: Option<(Source, u64)>,
     full_loading: bool,
     full_bytes: Option<Vec<u8>>,
     /// Reproductor interno: el vídeo se ve DENTRO de la app.
@@ -298,6 +298,8 @@ pub struct FemApp {
     fullscreen: bool,
     /// Último comando de pantalla completa enviado (para esperar al backend).
     fs_cmd_t0: Option<Instant>,
+    /// Ventana modal de ayuda de fuentes (`?` del selector).
+    ayuda_fuente: bool,
 
     avatar: Option<Tex>,
     status: String,
@@ -413,6 +415,7 @@ impl FemApp {
             menu_video: false,
             fullscreen: false,
             fs_cmd_t0: None,
+            ayuda_fuente: false,
             avatar: None,
             status: String::from("FemHeaven lista"),
         };
@@ -589,33 +592,38 @@ impl FemApp {
                     };
                     self.evict_thumbs();
                 }
-                Msg::Thumb { gen_id, id, image }
-                    if gen_id == self.gen_id
-                        || gen_id == self.thumb_gen
-                        || gen_id == self.feed_gen =>
+                Msg::Thumb {
+                    gen_id,
+                    fuente,
+                    id,
+                    image,
+                } if gen_id == self.gen_id
+                    || gen_id == self.thumb_gen
+                    || gen_id == self.feed_gen =>
                 {
                     if debug {
-                        eprintln!("[fh] miniatura #{id} lista");
+                        eprintln!("[fh] miniatura {fuente:?} #{id} lista");
                     }
                     let (w, h) = (image.width() as usize, image.height() as usize);
                     let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], image.as_raw());
                     let handle = self.ctx.load_texture(
-                        format!("thumb-{id}"),
+                        format!("thumb-{fuente:?}-{id}"),
                         ci,
                         egui::TextureOptions::LINEAR,
                     );
-                    self.thumbs.insert(id, Tex { handle, w, h });
+                    self.thumbs.insert((fuente, id), Tex { handle, w, h });
                 }
                 Msg::Full {
                     gen_id,
+                    fuente,
                     id,
                     image,
                     bytes,
-                } if gen_id == self.gen_id && self.full_id == Some(id) => {
+                } if gen_id == self.gen_id && self.full_id == Some((fuente, id)) => {
                     let (w, h) = (image.width() as usize, image.height() as usize);
                     let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], image.as_raw());
                     let handle = self.ctx.load_texture(
-                        format!("full-{id}"),
+                        format!("full-{fuente:?}-{id}"),
                         ci,
                         egui::TextureOptions::LINEAR,
                     );
@@ -677,15 +685,15 @@ impl FemApp {
         if self.thumbs.len() <= MAX_THUMBS {
             return;
         }
-        let keep: HashSet<u64> = self
+        let keep: HashSet<(Source, u64)> = self
             .posts
             .iter()
-            .map(|p| p.id)
-            .chain(self.fav_posts.iter().map(|p| p.id))
-            .chain(self.feed_posts.iter().map(|p| p.id))
+            .map(|p| (p.fuente, p.id))
+            .chain(self.fav_posts.iter().map(|p| (p.fuente, p.id)))
+            .chain(self.feed_posts.iter().map(|p| (p.fuente, p.id)))
             .chain(self.full_id)
             .collect();
-        self.thumbs.retain(|id, _| keep.contains(id));
+        self.thumbs.retain(|key, _| keep.contains(key));
     }
 
     // ---------- favoritas ----------
@@ -736,11 +744,11 @@ impl FemApp {
     }
 
     fn ensure_fav_thumbs(&mut self) {
-        let thumbs: Vec<(u64, String)> = self
+        let thumbs: Vec<(Source, u64, String)> = self
             .fav_posts
             .iter()
-            .filter(|p| !p.thumb.is_empty() && !self.thumbs.contains_key(&p.id))
-            .map(|p| (p.id, p.thumb.clone()))
+            .filter(|p| !p.thumb.is_empty() && !self.thumbs.contains_key(&(p.fuente, p.id)))
+            .map(|p| (p.fuente, p.id, p.thumb.clone()))
             .collect();
         if thumbs.is_empty() {
             return;
@@ -796,7 +804,7 @@ impl FemApp {
         self.rebuild_fav_posts();
 
         // Si la imagen ya está en memoria, la copiamos sin volver a bajarla.
-        if self.full_id == Some(p.id)
+        if self.full_id == Some((p.fuente, p.id))
             && let Some(bytes) = self.full_bytes.clone()
         {
             let base = self.file_base(&p);
@@ -936,7 +944,7 @@ impl FemApp {
         let Some(p) = self.active_list().get(idx).cloned() else {
             return;
         };
-        self.full_id = Some(p.id);
+        self.full_id = Some((p.fuente, p.id));
         self.store.perfil.stats.vistas += 1;
         self.store.save_perfil();
         if p.is_video {
@@ -952,6 +960,7 @@ impl FemApp {
         self.status = format!("cargando #{}…", p.id);
         let job = ViewJob::View {
             gen_id: self.gen_id,
+            fuente: p.fuente,
             id: p.id,
             url: p.view.clone(),
         };
@@ -1152,7 +1161,7 @@ impl FemApp {
             self.status = format!("{}: sin archivo", p.id);
             return;
         }
-        if self.full_id == Some(p.id)
+        if self.full_id == Some((p.fuente, p.id))
             && let Some(bytes) = self.full_bytes.clone()
         {
             match jobs::write_picture(&bytes, &base) {
@@ -1252,13 +1261,21 @@ impl FemApp {
             let src = egui::ComboBox::from_label("fuente:")
                 .selected_text(self.store.perfil.fuente.label())
                 .show_ui(ui, |ui| {
-                    for s in Source::ALL {
+                    for s in Source::EN_COMBO {
                         ui.selectable_value(&mut self.store.perfil.fuente, s, s.label());
                     }
                 });
             if src.response.changed() {
                 self.store.save_perfil();
                 self.user_search(0);
+            }
+            // Ayuda: qué trae cada fuente (modal, sin mucho texto).
+            if ui
+                .small_button("?")
+                .on_hover_text("qué trae cada fuente")
+                .clicked()
+            {
+                self.ayuda_fuente = true;
             }
 
             let rat = egui::ComboBox::from_label("contenido:")
@@ -2547,7 +2564,7 @@ impl FemApp {
                     .width(300.0)
                     .selected_text(self.store.perfil.fuente.label())
                     .show_ui(ui, |ui| {
-                        for s in Source::ALL {
+                        for s in Source::EN_COMBO {
                             ui.selectable_value(&mut self.store.perfil.fuente, s, s.label());
                         }
                     });
@@ -2661,7 +2678,7 @@ impl FemApp {
                     let c = egui::ComboBox::from_id_salt("pf-src")
                         .selected_text(self.store.perfil.fuente.label())
                         .show_ui(ui, |ui| {
-                            for s in Source::ALL {
+                            for s in Source::EN_COMBO {
                                 ui.selectable_value(&mut self.store.perfil.fuente, s, s.label());
                             }
                         });
@@ -3102,14 +3119,14 @@ fn paint_cell(
     rect: Rect,
     resp: &Response,
     p: &Post,
-    thumbs: &HashMap<u64, Tex>,
+    thumbs: &HashMap<(Source, u64), Tex>,
     focused: bool,
     is_fav: bool,
     accent: Color32,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 6.0, Color32::from_rgb(20, 20, 26));
-    match thumbs.get(&p.id) {
+    match thumbs.get(&(p.fuente, p.id)) {
         Some(t) if t.w > 0 && t.h > 0 => {
             let (w, h) = (t.w as f32, t.h as f32);
             let s = (rect.width() / w).min(rect.height() / h);
@@ -3281,6 +3298,32 @@ impl eframe::App for FemApp {
             if salir {
                 self.fullscreen = false;
                 self.pedir_fullscreen(ui);
+            }
+        }
+
+        // Ayuda de fuentes: modal con lo que trae cada una (poco texto).
+        if self.ayuda_fuente {
+            let mut cerrar = false;
+            egui::Window::new("fuentes de la galería")
+                .id(egui::Id::unique("fh_ayuda_fuente"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ui.ctx(), |ui| {
+                    for s in Source::EN_COMBO {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(s.label()).strong().color(self.accent));
+                        });
+                        ui.label(s.ayuda());
+                        ui.add_space(6.0);
+                    }
+                    ui.separator();
+                    if ui.button("cerrar").clicked() {
+                        cerrar = true;
+                    }
+                });
+            if cerrar {
+                self.ayuda_fuente = false;
             }
         }
     }

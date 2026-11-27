@@ -38,6 +38,7 @@ pub enum SearchJob {
 pub enum ViewJob {
     View {
         gen_id: u64,
+        fuente: Source,
         id: u64,
         url: String,
     },
@@ -69,11 +70,14 @@ pub enum Msg {
     },
     Thumb {
         gen_id: u64,
+        /// Los IDs colisionan entre boorus: la clave es (fuente, id).
+        fuente: Source,
         id: u64,
         image: image::RgbaImage,
     },
     Full {
         gen_id: u64,
+        fuente: Source,
         id: u64,
         image: image::RgbaImage,
         bytes: Vec<u8>,
@@ -324,26 +328,11 @@ pub fn spawn_search_thread(
                         ctx.request_repaint();
                         continue;
                     }
-                    let mut iters: Vec<std::vec::IntoIter<Post>> =
-                        buckets.into_iter().map(Vec::into_iter).collect();
-                    let mut posts: Vec<Post> = Vec::new();
-                    let mut seen = std::collections::HashSet::new();
-                    let mut done = false;
-                    while !done {
-                        done = true;
-                        for it in &mut iters {
-                            if let Some(p) = it.next() {
-                                done = false;
-                                if seen.insert((p.fuente, p.id)) {
-                                    posts.push(p);
-                                }
-                            }
-                        }
-                    }
-                    let thumbs: Vec<(u64, String)> = posts
+                    let posts = booru::mezcla_redonda(buckets);
+                    let thumbs: Vec<(Source, u64, String)> = posts
                         .iter()
                         .filter(|p| !p.thumb.is_empty())
-                        .map(|p| (p.id, p.thumb.clone()))
+                        .map(|p| (p.fuente, p.id, p.thumb.clone()))
                         .collect();
                     let _ = tx.send(Msg::Posts { gen_id, posts });
                     let (ctx2, tx2, agent2, live2) =
@@ -362,10 +351,10 @@ pub fn spawn_search_thread(
                     sort,
                 } => match booru::fetch(&agent, source, &tags, page, rating, sort) {
                     Ok(posts) => {
-                        let thumbs: Vec<(u64, String)> = posts
+                        let thumbs: Vec<(Source, u64, String)> = posts
                             .iter()
                             .filter(|p| !p.thumb.is_empty())
-                            .map(|p| (p.id, p.thumb.clone()))
+                            .map(|p| (p.fuente, p.id, p.thumb.clone()))
                             .collect();
                         let _ = tx.send(Msg::Posts { gen_id, posts });
                         let (ctx2, tx2, agent2, live2) =
@@ -439,7 +428,7 @@ pub fn thumb_batch(
     live_gen: Arc<AtomicU64>,
     tx: Sender<Msg>,
     gen_id: u64,
-    thumbs: Vec<(u64, String)>,
+    thumbs: Vec<(Source, u64, String)>,
 ) {
     if thumbs.is_empty() {
         return;
@@ -451,7 +440,7 @@ pub fn thumb_batch(
             let (ctx, tx) = (ctx.clone(), tx.clone());
             let (agent, live_gen) = (agent.clone(), live_gen.clone());
             s.spawn(move || {
-                for (id, url) in chunk {
+                for (fuente, id, url) in chunk {
                     if live_gen.load(Ordering::Relaxed) != gen_id {
                         break;
                     }
@@ -462,6 +451,7 @@ pub fn thumb_batch(
                     };
                     let _ = tx.send(Msg::Thumb {
                         gen_id,
+                        fuente: *fuente,
                         id: *id,
                         image: img,
                     });
@@ -533,11 +523,17 @@ pub fn spawn_view_thread(
                     let _ = tx.send(Msg::Export { msg });
                     ctx.request_repaint();
                 }
-                ViewJob::View { gen_id, id, url } => {
+                ViewJob::View {
+                    gen_id,
+                    fuente,
+                    id,
+                    url,
+                } => {
                     let res = fetch_bytes(&agent, &url, true).and_then(|b| {
                         let img = decode_capped(&b, 4096)?;
                         Ok(Msg::Full {
                             gen_id,
+                            fuente,
                             id,
                             image: img,
                             bytes: b,
