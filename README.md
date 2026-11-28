@@ -85,7 +85,25 @@ En el visor de un vídeo:
 └── historial.json    últimas búsquedas
 ```
 
-## Compilar y usar
+## Instalación
+
+```bash
+./install.sh             # ~/.local/bin + menú + iconos (sin sudo)
+femheaven "femboy"       # ya en tu PATH
+```
+
+| Modo | Qué hace |
+| --- | --- |
+| `./install.sh` | release en `~/.local/bin`, entrada de menú e iconos |
+| `./install.sh --system` | igual, pero en `/usr/local/bin` (pide sudo) |
+| `./install.sh --dev` | sólo compila en debug |
+| `./install.sh --uninstall` | quita binario, menú e iconos — tus datos se quedan |
+
+Al terminar corre `--selftest` para comprobar las fuentes en vivo. Los
+iconos (16–256) están en `assets/iconos/`; si cambias el diseño maestro
+`assets/femheaven.png`, regenera los tamaños con `python3 assets/icono.py`.
+
+## Compilar a mano
 
 ```bash
 cargo build --release
@@ -158,3 +176,5 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - [x] M21 — «todas las fuentes» (las 5 mezcladas en redonda) y ayuda `?`
 - [x] M22 — E-Hentai: galerías completas leídas como cómics (flechas
       sobre sus páginas, idioma con combo propio)
+- [x] M23 — v0.5: `install.sh` (user / --system / --dev / --uninstall),
+      iconos en `assets/` e instalación en el README
