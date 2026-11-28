@@ -5,6 +5,7 @@
 //!   femheaven                → arranca con tu tag de perfil (o «femboy»)
 //!   femheaven "mi tag"       → arranca con ese tag
 //!   femheaven --selftest     → prueba la red, el decodificador y el guardado
+//!   femheaven --help         → muestra este mismo resumen y no arranca
 
 mod app;
 mod booru;
@@ -21,8 +22,25 @@ fn main() -> Result<()> {
         jobs::selftest()?;
         return data::selftest();
     }
+    // --help imprime el uso y no abre ventana (antes arrancaba la app entera).
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        for linea in [
+            "FemHeaven — galería de imágenes (boorus) con visor integrado",
+            "",
+            "  femheaven                arranca con tu tag de perfil (o «femboy»)",
+            "  femheaven \"mi tag\"       arranca con ese tag",
+            "  femheaven --selftest     prueba las fuentes en vivo y los datos",
+            "  femheaven --help         este resumen (también -h)",
+            "",
+            "Datos: ~/FemHeavenData  ·  Instalador: ./install.sh --help",
+        ] {
+            println!("{linea}");
+        }
+        return Ok(());
+    }
     // El tag de la línea de mandos manda sobre el del perfil.
-    let cli_tag = args.get(1).cloned();
+    // Un flag que no conocemos no debe acabar siendo un «tag».
+    let cli_tag = args.get(1).filter(|a| !a.starts_with('-')).cloned();
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
