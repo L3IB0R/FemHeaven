@@ -172,6 +172,8 @@ pub struct Perfil {
     pub excluir: String,
     /// El bloque de filtros/búsqueda de la barra superior está plegado.
     pub filtros_ocultos: bool,
+    /// Idioma en E-Hentai (`language:*`); vacío = cualquiera.
+    pub idioma: String,
     /// Estadísticas de uso.
     pub stats: Stats,
 }
@@ -197,6 +199,7 @@ impl Default for Perfil {
             ocultar_videos: false,
             excluir: String::new(),
             filtros_ocultos: false,
+            idioma: String::new(),
             stats: Stats::default(),
         }
     }
@@ -533,5 +536,7 @@ mod tests {
         assert!(texto.contains("filtros_ocultos"));
         let otra: Perfil = serde_json::from_str(&texto).unwrap();
         assert!(!otra.filtros_ocultos);
+        // El idioma de E-Hentai también: vacío por defecto (cualquiera).
+        assert!(otra.idioma.is_empty());
     }
 }

@@ -290,6 +290,27 @@ pub struct FemApp {
     full_id: Option<(Source, u64)>,
     full_loading: bool,
     full_bytes: Option<Vec<u8>>,
+    /// E-Hentai: URLs `/s/` de las páginas de la galería abierta.
+    eh_urls: Vec<String>,
+    /// URL de la galería (para pedir más bloques `?p=`).
+    eh_url: String,
+    /// Índice de página dentro de la galería.
+    eh_idx: usize,
+    /// Total de imágenes de la galería (si se conoce).
+    eh_total: Option<usize>,
+    /// Puede haber más bloques de páginas por cargar.
+    eh_mas: bool,
+    /// Próximo bloque a pedir (`?p=N`).
+    eh_bloque: usize,
+    /// Galería de la que vienen `eh_urls` (None = no es E-Hentai).
+    eh_clave: Option<u64>,
+    /// Hay que avanzar a la primera página del bloque en curso.
+    eh_pendiente: bool,
+    /// Guardar la primera galería pedida (S desde la cuadrícula).
+    eh_guardar: bool,
+    eh_guardar_base: String,
+    /// Último estado de foco visto (traza FH_DEBUG).
+    foco_antes: Option<bool>,
     /// Reproductor interno: el vídeo se ve DENTRO de la app.
     video: Option<crate::video::Reproductor>,
     /// Menú «⋯» del visor (solo para vídeos).
@@ -411,6 +432,17 @@ impl FemApp {
             full_id: None,
             full_loading: false,
             full_bytes: None,
+            eh_urls: Vec::new(),
+            eh_url: String::new(),
+            eh_idx: 0,
+            eh_total: None,
+            eh_mas: false,
+            eh_bloque: 0,
+            eh_clave: None,
+            eh_pendiente: false,
+            eh_guardar: false,
+            eh_guardar_base: String::new(),
+            foco_antes: None,
             video: None,
             menu_video: false,
             fullscreen: false,
@@ -531,10 +563,14 @@ impl FemApp {
     }
 
     fn start_search(&mut self, page: usize) {
-        let tags = self.tags.trim().to_string();
+        let mut tags = self.tags.trim().to_string();
         if tags.is_empty() {
             self.status = "escribe al menos un tag".into();
             return;
+        }
+        // E-Hentai: el idioma elegido en el combo entra como tag extra.
+        if self.store.perfil.fuente == Source::EHentai && !self.store.perfil.idioma.is_empty() {
+            tags.push_str(&format!(" language:{}", self.store.perfil.idioma));
         }
         self.gen_id = self.live_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.page = page;
@@ -630,6 +666,61 @@ impl FemApp {
                     self.full = Some(Tex { handle, w, h });
                     self.full_bytes = Some(bytes);
                     self.full_loading = false;
+                    if debug && fuente == Source::EHentai {
+                        eprintln!("[fh] página de galería #{id} lista");
+                    }
+                }
+                Msg::EhGaleria {
+                    gen_id,
+                    id,
+                    bloque,
+                    urls,
+                    total,
+                } if gen_id == self.gen_id && self.eh_clave == Some(id) => {
+                    if debug {
+                        eprintln!("[fh] galería #{id} bloque {bloque}: {} págs", urls.len());
+                    }
+                    if let Some(t) = total {
+                        self.eh_total = Some(t);
+                    }
+                    self.eh_mas = urls.len() >= 20;
+                    self.eh_bloque = bloque + 1;
+                    if bloque == 0 {
+                        self.eh_urls = urls;
+                        if self.eh_urls.is_empty() {
+                            self.full_loading = false;
+                            self.status = format!("galería #{id} vacía");
+                        } else {
+                            // Guardado programado desde la cuadrícula (S):
+                            // se escribe la primera página al llegar.
+                            if self.eh_guardar
+                                && let Some(u) = self.eh_urls.first().cloned()
+                            {
+                                self.eh_guardar = false;
+                                let base = std::mem::take(&mut self.eh_guardar_base);
+                                let _ = self.tx_view.send(ViewJob::SaveEh {
+                                    gen_id: self.gen_id,
+                                    url: u,
+                                    base,
+                                });
+                            }
+                            self.eh_idx = 0;
+                            self.cargar_pagina_eh();
+                        }
+                    } else if urls.is_empty() {
+                        // No hay más páginas: fin de la galería.
+                        self.eh_pendiente = false;
+                        self.full_loading = false;
+                        self.status = "fin de la galería".into();
+                    } else {
+                        let base = self.eh_urls.len();
+                        self.eh_urls.extend(urls);
+                        if self.eh_pendiente {
+                            self.eh_pendiente = false;
+                            self.eh_idx = base;
+                            self.cargar_pagina_eh();
+                        }
+                    }
                 }
                 Msg::Saved { gen_id, path } if gen_id == self.gen_id => {
                     if debug {
@@ -644,6 +735,9 @@ impl FemApp {
                     self.status = format!("error: {msg}");
                     self.busy = false;
                     self.full_loading = false;
+                    // Un bloque de E-Hentai que falla no debe dejar las
+                    // flechas bloqueadas: se podrá volver a pedir.
+                    self.eh_pendiente = false;
                 }
                 Msg::FavSaved {
                     id,
@@ -947,6 +1041,11 @@ impl FemApp {
         self.full_id = Some((p.fuente, p.id));
         self.store.perfil.stats.vistas += 1;
         self.store.save_perfil();
+        if p.fuente == Source::EHentai {
+            // Una tarjeta = una galería completa: primero sus páginas.
+            self.eh_abrir(&p);
+            return;
+        }
         if p.is_video {
             // El vídeo se reproduce DENTRO de la aplicación (sin ventanas).
             self.iniciar_video(&p);
@@ -967,7 +1066,114 @@ impl FemApp {
         let _ = self.tx_view.send(job);
     }
 
+    // ---------- E-Hentai: galerías y páginas ----------
+
+    /// Pide la primera página de enlaces de una galería; cuando llegue,
+    /// `Msg::EhGaleria` dispara la descarga de la imagen.
+    fn eh_abrir(&mut self, p: &Post) {
+        self.detener_video();
+        self.menu_video = false;
+        self.eh_urls.clear();
+        self.eh_idx = 0;
+        self.eh_total = None;
+        self.eh_mas = true;
+        self.eh_bloque = 1;
+        self.eh_pendiente = false;
+        self.eh_clave = Some(p.id);
+        self.eh_url = p.view.clone();
+        self.full = None;
+        self.full_bytes = None;
+        self.full_loading = true;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.status = format!("abriendo galería #{}…", p.id);
+        let _ = self.tx_view.send(ViewJob::EhGaleria {
+            gen_id: self.gen_id,
+            id: p.id,
+            url: p.view.clone(),
+            bloque: 0,
+        });
+    }
+
+    /// Descarga la página `eh_idx` de la galería (URL fresca cada vez).
+    fn cargar_pagina_eh(&mut self) {
+        let (Some(id), Some(url)) = (self.eh_clave, self.eh_urls.get(self.eh_idx).cloned()) else {
+            return;
+        };
+        self.detener_video();
+        self.menu_video = false;
+        self.full = None;
+        self.full_bytes = None;
+        self.full_loading = true;
+        self.status = match self.eh_total {
+            Some(t) => format!("página {}/{t}…", self.eh_idx + 1),
+            None => format!("página {}…", self.eh_idx + 1),
+        };
+        let _ = self.tx_view.send(ViewJob::EhImagen {
+            gen_id: self.gen_id,
+            id,
+            url,
+        });
+    }
+
+    /// Flecha derecha dentro de una galería: siguiente página; al acabar,
+    /// la siguiente galería de la cuadrícula.
+    fn eh_pag_sig(&mut self) {
+        // Si aún baja una página (o el bloque), la tecla espera: avanzar
+        // a ciegas desincroniza el visor y repite peticiones.
+        if self.full_loading {
+            return;
+        }
+        if self.eh_idx + 1 < self.eh_urls.len() {
+            self.eh_idx += 1;
+            self.cargar_pagina_eh();
+        } else if self.eh_mas && !self.eh_pendiente {
+            // Faltan páginas: pedir el siguiente bloque de 20 y avanzar
+            // cuando llegue (eh_pendiente).
+            self.eh_pendiente = true;
+            self.full_loading = true;
+            self.status = "cargando más páginas…".into();
+            if let Some(id) = self.eh_clave {
+                let _ = self.tx_view.send(ViewJob::EhGaleria {
+                    gen_id: self.gen_id,
+                    id,
+                    url: self.eh_url.clone(),
+                    bloque: self.eh_bloque,
+                });
+            }
+        } else {
+            // Fin de la galería: la siguiente tarjeta.
+            self.eh_clave = None;
+            self.step(1);
+        }
+    }
+
+    /// Flecha izquierda dentro de una galería: página anterior; al llegar
+    /// al principio, la galería anterior de la cuadrícula.
+    fn eh_pag_ant(&mut self) {
+        if self.full_loading {
+            return;
+        }
+        if self.eh_idx > 0 {
+            self.eh_idx -= 1;
+            self.cargar_pagina_eh();
+        } else {
+            self.eh_clave = None;
+            self.step(-1);
+        }
+    }
+
     fn step(&mut self, delta: i32) {
+        // En una galería de E-Hentai las flechas recorren PÁGINAS; solo
+        // al pasar de los límites se salta a la siguiente/anterior.
+        if self.eh_clave.is_some() {
+            if delta > 0 {
+                self.eh_pag_sig();
+            } else {
+                self.eh_pag_ant();
+            }
+            return;
+        }
         let n = self.active_len() as i32;
         if n == 0 {
             return;
@@ -978,6 +1184,9 @@ impl FemApp {
     }
 
     fn close_viewer(&mut self) {
+        if std::env::var_os("FH_DEBUG").is_some() {
+            eprintln!("[fh] visor cerrado");
+        }
         self.detener_video();
         self.menu_video = false;
         self.view_idx = None;
@@ -987,6 +1196,12 @@ impl FemApp {
         self.full_loading = false;
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
+        self.eh_urls.clear();
+        self.eh_url.clear();
+        self.eh_clave = None;
+        self.eh_pendiente = false;
+        self.eh_total = None;
+        self.eh_mas = false;
     }
 
     /// Pide a la ventana entrar o salir de pantalla completa y anota cuándo,
@@ -1174,6 +1389,37 @@ impl FemApp {
             }
             return;
         }
+        // E-Hentai: la URL de imagen solo se resuelve pidiendo la página
+        // `/s/` (y caduca), así que guardar pasa por el mismo camino.
+        if p.fuente == Source::EHentai {
+            let url = if self.eh_clave == Some(p.id) {
+                self.eh_urls.get(self.eh_idx).cloned()
+            } else {
+                None
+            };
+            if let Some(u) = url {
+                let job = ViewJob::SaveEh {
+                    gen_id: self.gen_id,
+                    url: u,
+                    base,
+                };
+                if self.tx_view.send(job).is_ok() {
+                    self.status = format!("guardando página {}…", self.eh_idx + 1);
+                }
+            } else {
+                // Sin galería abierta: se pide y se guarda al llegar.
+                self.eh_guardar = true;
+                self.eh_guardar_base = base;
+                let _ = self.tx_view.send(ViewJob::EhGaleria {
+                    gen_id: self.gen_id,
+                    id: p.id,
+                    url: p.view.clone(),
+                    bloque: 0,
+                });
+                self.status = format!("preparando galería #{} para guardar…", p.id);
+            }
+            return;
+        }
         let job = ViewJob::Save {
             gen_id: self.gen_id,
             url: p.save_url().to_string(),
@@ -1276,6 +1522,33 @@ impl FemApp {
                 .clicked()
             {
                 self.ayuda_fuente = true;
+            }
+            // Idioma de E-Hentai (tag `language:*`): solo tiene sentido
+            // con esa fuente, así que el combo aparece solo con ella.
+            if self.store.perfil.fuente == Source::EHentai {
+                let actual = self.store.perfil.idioma.as_str();
+                let texto = if actual.is_empty() {
+                    "cualquiera"
+                } else {
+                    actual
+                };
+                let c = egui::ComboBox::from_label("idioma:")
+                    .selected_text(texto)
+                    .show_ui(ui, |ui| {
+                        for (v, l) in [
+                            ("", "cualquiera"),
+                            ("spanish", "español"),
+                            ("english", "english"),
+                            ("translated", "translated"),
+                            ("japanese", "japonés"),
+                        ] {
+                            ui.selectable_value(&mut self.store.perfil.idioma, v.to_string(), l);
+                        }
+                    });
+                if c.response.changed() {
+                    self.store.save_perfil();
+                    self.user_search(0);
+                }
             }
 
             let rat = egui::ComboBox::from_label("contenido:")
@@ -1886,10 +2159,18 @@ impl FemApp {
             let sp =
                 Rect::from_center_size(area.center() + Vec2::new(0.0, -24.0), Vec2::splat(24.0));
             ui.put(sp, egui::Spinner::new());
+            let txt = if self.eh_clave.is_some() {
+                match self.eh_total {
+                    Some(t) => format!("cargando página {}/{}…", self.eh_idx + 1, t),
+                    None => format!("cargando página {}…", self.eh_idx + 1),
+                }
+            } else {
+                "cargando imagen…".into()
+            };
             ui.painter().text(
                 area.center() + Vec2::new(0.0, 20.0),
                 Align2::CENTER_CENTER,
-                "cargando imagen…",
+                txt,
                 FontId::proportional(16.0),
                 Color32::GRAY,
             );
@@ -2096,8 +2377,17 @@ impl FemApp {
             .rect_filled(bar, 0.0, Color32::from_black_alpha(170));
         let heart = if is_fav { " ♥ favorita" } else { "" };
         let tags_short: String = p.tags.chars().take(52).collect();
+        // En una galería de E-Hentai se lee la página, no la posición.
+        let pagina = if self.eh_clave.is_some() {
+            match self.eh_total {
+                Some(t) => format!(" · pág {}/{t}", self.eh_idx + 1),
+                None => format!(" · pág {}", self.eh_idx + 1),
+            }
+        } else {
+            String::new()
+        };
         let info = format!(
-            " {i}/{n} · #{id} · zoom {z:.0}%{heart} · {tags}",
+            " {i}/{n} · #{id}{pagina} · zoom {z:.0}%{heart} · {tags}",
             i = idx + 1,
             n = n,
             id = p.id,
@@ -3166,10 +3456,16 @@ fn paint_cell(
         Vec2::new(rect.width(), bh),
     );
     painter.rect_filled(b, 0.0, Color32::from_black_alpha(150));
+    // E-Hentai no da votos en el listado: la tarjeta es una galería.
+    let pie = if p.fuente == Source::EHentai {
+        format!("#{}  galería", p.id)
+    } else {
+        format!("#{}  {} pts", p.id, p.score)
+    };
     painter.text(
         Pos2::new(b.left() + 5.0, b.center().y),
         Align2::LEFT_CENTER,
-        format!("#{}  {} pts", p.id, p.score),
+        pie,
         FontId::proportional(10.5),
         Color32::from_rgb(215, 215, 225),
     );
@@ -3191,6 +3487,15 @@ impl eframe::App for FemApp {
         self.enter_consumed = false;
         self.drain();
 
+        // Traza de foco (FH_DEBUG): sin foco no llega ni una tecla.
+        if std::env::var_os("FH_DEBUG").is_some() {
+            let foco = ui.input(|i| i.focused);
+            if Some(foco) != self.foco_antes {
+                eprintln!("[fh] foco de ventana: {foco}");
+                self.foco_antes = Some(foco);
+            }
+        }
+
         // Pantallas de arranque: splash y bienvenida única.
         match self.fase {
             Fase::Splash => {
@@ -3205,6 +3510,9 @@ impl eframe::App for FemApp {
                     } else {
                         Fase::Bienvenida
                     };
+                    // La ventana nace sin foco si se abre desde un script:
+                    // sin foco no llega ni una tecla, así que se pide ya.
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 return;
             }
@@ -3221,6 +3529,9 @@ impl eframe::App for FemApp {
         // pelearse con el retraso de un frame del backend.
         if ui.input(|i| i.key_pressed(Key::F11)) {
             self.fullscreen = !self.fullscreen;
+            if std::env::var_os("FH_DEBUG").is_some() {
+                eprintln!("[fh] fullscreen: {}", self.fullscreen);
+            }
             self.pedir_fullscreen(ui);
         }
         // Esc también sale, pero solo si no hay visor: con visor abierto,

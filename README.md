@@ -22,6 +22,16 @@ hecho a tu gusto. Hecho en Rust + egui.
 | Safebooru | 100% abierto, solo contenido seguro |
 | **e621** | Abierto, furry con NSFW |
 | Yande.re | Abierto, anime general (no tiene tag «femboy») |
+| **todas** | Las 5 anteriores a la vez, mezcladas en redonda |
+| **E-Hentai** | Cómics y doujinshi: cada tarjeta es una **galería completa** |
+
+Con **E-Hentai** las flechas `→` `←` recorren las **páginas** de la galería
+abierta (se piden bloques de 20 sobre la marcha) y al terminar se salta a
+la siguiente galería de la cuadrícula. El combo de **idioma** (`español`,
+`english`, `translated`…) solo aparece con esta fuente; las URLs de imagen
+caducan, así que se piden siempre frescas. **todas** no la incluye: esa
+opción es solo los 5 boorus. El botón `?` de la barra explica qué trae
+cada fuente.
 
 Búsqueda por tags con **autocompletado** (Danbooru), **chips** para quitar
 tags de un clic, **Enter busca lo escrito**, filtro de contenido
@@ -82,7 +92,7 @@ cargo build --release
 ./target/release/femheaven              # arranca con tu tag de perfil
 ./target/release/femheaven "mi tag"     # con tu tag
 FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
-./target/release/femheaven --selftest   # prueba las 5 fuentes + datos
+./target/release/femheaven --selftest   # prueba las 6 fuentes + datos
 ```
 
 ## Pestañas
@@ -115,7 +125,8 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - `Enter` en el campo — buscar lo escrito · `⏱` — historial · `⚙` — avanzada
 
 **Visor**
-- `←` `→` — imagen anterior / siguiente
+- `←` `→` — imagen anterior / siguiente (en E-Hentai: página de la
+  galería; al terminar, la siguiente galería)
 - rueda del ratón — zoom · arrastrar — mover
 - `+` `-` — zoom · `0` / `r` — reset
 - `F` — favorita · `S` — guardar la imagen
@@ -141,3 +152,9 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - [x] M17 — el vídeo se reproduce **dentro** de la app (ffmpeg + audio sin
       ventana) con controles en el visor y apertura externa opcional
 - [x] M18 — v0.4: README, versión 0.4.0 y release
+- [x] M19 — la favorita ya no expulsa del visor y la cuadrícula sin
+      tooltips que la tapaban
+- [x] M20 — filtros plegables (▸) y pantalla completa con F11 / `⛶`
+- [x] M21 — «todas las fuentes» (las 5 mezcladas en redonda) y ayuda `?`
+- [x] M22 — E-Hentai: galerías completas leídas como cómics (flechas
+      sobre sus páginas, idioma con combo propio)

@@ -7,8 +7,10 @@
 //! - e621:      abierto, furry con NSFW. `page` 1-based.
 
 use anyhow::{Context, Result};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::LazyLock;
 
 pub const UA: &str = "FemHeaven/0.4 (personal gallery)";
 
@@ -19,6 +21,9 @@ pub enum Source {
     Danbooru,
     Yande,
     E621,
+    /// E-Hentai: galerías de cómics/doujinshi (HTML, no API JSON).
+    /// Una tarjeta = una galería; el visor recorre sus páginas.
+    EHentai,
     /// Las 5 fuentes a la vez, mezcladas en redonda (no consulta un booru
     /// concreto: `fetch` la descompone).
     Todas,
@@ -34,8 +39,10 @@ impl Source {
     ];
 
     /// Lo que ofrece el selector de fuentes («todas» primero).
-    pub const EN_COMBO: [Source; 6] = [
+    /// E-Hentai va aparte de «todas»: esa opción es solo los 5 boorus.
+    pub const EN_COMBO: [Source; 7] = [
         Source::Todas,
+        Source::EHentai,
         Source::Danbooru,
         Source::Xbooru,
         Source::Safebooru,
@@ -50,6 +57,7 @@ impl Source {
             Source::Danbooru => "Danbooru",
             Source::Yande => "Yande.re",
             Source::E621 => "e621",
+            Source::EHentai => "E-Hentai",
             Source::Todas => "todas",
         }
     }
@@ -81,12 +89,18 @@ impl Source {
                 "anime general en japonés. No tiene el tag «femboy»:\n\
                  para eso usa Danbooru o Xbooru."
             }
+            Source::EHentai => {
+                "cómics y doujinshi: cada tarjeta es una galería COMPLETA.\n\
+                 Las flechas → ← recorren sus páginas y al terminar salta\n\
+                 a la siguiente galería. Elige idioma con el combo de al lado."
+            }
         }
     }
 
     fn endpoint(self, tags: &str, page: usize, rating: Rating, sort: Sort) -> String {
-        // `Todas` no consulta una URL propia: `fetch` la descompone antes.
-        if self == Source::Todas {
+        // Ni «todas» ni E-Hentai tienen URL propia en este camino:
+        // `fetch` las descompone antes.
+        if matches!(self, Source::Todas | Source::EHentai) {
             return String::new();
         }
         let t = tags.split_whitespace().collect::<Vec<_>>().join("+");
@@ -123,7 +137,7 @@ impl Source {
                 page + 1
             ),
             // Inalcanzable: el principio de `endpoint` ya lo devuelve vacío.
-            Source::Todas => String::new(),
+            Source::Todas | Source::EHentai => String::new(),
         }
     }
 }
@@ -195,6 +209,9 @@ pub fn fetch(
 ) -> Result<Vec<Post>> {
     if source == Source::Todas {
         return fetch_todas(agent, tags, page, rating, sort);
+    }
+    if source == Source::EHentai {
+        return fetch_ehentai(agent, tags, page, rating);
     }
     let url = source.endpoint(tags, page, rating, sort);
     let resp = agent
@@ -275,6 +292,156 @@ pub fn mezcla_redonda(buckets: Vec<Vec<Post>>) -> Vec<Post> {
         }
     }
     posts
+}
+
+// ---------- E-Hentai (HTML, sin API) ----------
+//
+// E-Hentai no tiene API JSON abierta: se lee su HTML con regex (sin
+// dependencias pesadas). La URL de imagen lleva `keystamp` y CADUCA, así
+// que nunca se guarda: se pide la página `/s/` y se extrae el `src` en el
+// momento. Cada bloque del listado trae 20 galerías (paginación `&next=`)
+// y cada galería 20 imágenes (paginación `?p=`).
+
+/// División del listado: cada trozo arranca en el thumbnail de una fila.
+static EH_FILA: &str = "<div class=\"glthumb\"";
+/// Enlace de galería: gid + token.
+static EH_GALERIA: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"href="https://e-hentai\.org/g/(\d+)/([0-9a-f]+)/""#).unwrap());
+/// Título de la galería.
+static EH_GLINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<div class="glink">([^<]*)</div>"#).unwrap());
+/// Miniatura (el icono de torrents `g/t.png` se descarta).
+static EH_THUMB: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"src="(https://ehgt\.org/[^"]+)""#).unwrap());
+/// Tags de la galería (`language:spanish`, `artist:x`…).
+static EH_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"class="gt" title="([^"]+)""#).unwrap());
+/// Páginas de imagen de una galería (`/s/{hash}/{gid}-{n}`).
+static EH_S: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"href="(https://e-hentai\.org/s/[0-9a-f]+/\d+-\d+)""#).unwrap());
+/// Total de imágenes («Showing 1 - 20 of 53 images»).
+static EH_TOTAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)of (\d+) images").unwrap());
+/// URL fresca de la imagen dentro de una página `/s/`.
+static EH_IMG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"id="img" src="([^"]+)""#).unwrap());
+
+/// Busca en E-Hentai: una tarjeta por galería. `page` 0-based con bloques
+/// de 25 (`&next=`). El orden y el contenido «seguro» no son soportados
+/// por el servidor: `Rating::Seguro` se rechaza aquí mismo.
+pub fn fetch_ehentai(
+    agent: &ureq::Agent,
+    tags: &str,
+    page: usize,
+    rating: Rating,
+) -> Result<Vec<Post>> {
+    if rating == Rating::Seguro {
+        anyhow::bail!("E-Hentai es solo contenido adulto: elige «todo» en contenido");
+    }
+    let t = tags.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut url = format!("https://e-hentai.org/?f_search={}", url_encode(&t));
+    if page > 0 {
+        url.push_str(&format!("&next={}", 25 * page));
+    }
+    let html = agent
+        .get(&url)
+        .set("User-Agent", UA)
+        .call()
+        .with_context(|| "búsqueda en E-Hentai")?
+        .into_string()
+        .context("HTML de E-Hentai")?;
+    Ok(parse_eh_busqueda(&html))
+}
+
+/// Parsea el listado de búsqueda: devuelve una galería por fila.
+pub fn parse_eh_busqueda(html: &str) -> Vec<Post> {
+    let mut out = Vec::new();
+    for trozo in html.split(EH_FILA).skip(1) {
+        // El primer enlace `/g/` del trozo es el de ESTA fila (el de la
+        // siguiente aparece después de su propio thumbnail).
+        let Some(g) = EH_GALERIA.captures(trozo) else {
+            continue;
+        };
+        let Ok(gid) = g[1].parse::<u64>() else {
+            continue;
+        };
+        let token = g[2].to_string();
+        let titulo = EH_GLINK
+            .captures(trozo)
+            .map(|c| html_dec(&c[1]))
+            .unwrap_or_default();
+        // El thumb va primero en el trozo; el icono de torrents (g/t.png)
+        // aparece después y se descarta.
+        let thumb = EH_THUMB
+            .captures_iter(trozo)
+            .map(|c| c[1].to_string())
+            .find(|u| !u.contains("/g/t.png"))
+            .unwrap_or_default();
+        let tags = EH_TAG
+            .captures_iter(trozo)
+            .map(|c| html_dec(&c[1]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if titulo.is_empty() && tags.is_empty() {
+            continue;
+        }
+        out.push(Post {
+            id: gid,
+            fuente: Source::EHentai,
+            tags: format!("{titulo} {tags}").trim().to_string(),
+            // E-Hentai no da votos en el listado; el score queda en 0
+            // (las páginas de la galería se leen al abrirla).
+            score: 0,
+            thumb,
+            view: format!("https://e-hentai.org/g/{gid}/{token}/"),
+            full: String::new(),
+            width: 0,
+            height: 0,
+            is_video: false,
+        });
+    }
+    out
+}
+
+/// URLs de las páginas de imagen de una galería (20 por bloque `?p=`).
+pub fn parse_eh_paginas(html: &str) -> Vec<String> {
+    EH_S.captures_iter(html).map(|c| c[1].to_string()).collect()
+}
+
+/// Total de imágenes de la galería («Showing 1 - 20 of 53 images»).
+pub fn parse_eh_total(html: &str) -> Option<usize> {
+    EH_TOTAL.captures(html)?.get(1)?.as_str().parse().ok()
+}
+
+/// URL fresca de la imagen dentro de una página `/s/` (caduca: pedirla
+/// siempre de nuevo, sin cachear).
+pub fn parse_eh_imagen(html: &str) -> Option<String> {
+    Some(html_dec(&EH_IMG.captures(html)?[1]))
+}
+
+/// Decodifica las entidades HTML más comunes de los títulos.
+fn html_dec(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+}
+
+/// Codifica para usar en la query de búsqueda (`f_search=`).
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*' | '.') {
+            out.push(c);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).as_bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
 }
 
 /// e621 no admite `rating:general` como filtro, así que descartamos aquí
@@ -403,8 +570,8 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
                 duration > 0.0 || matches!(ext.as_str(), "webm" | "mp4" | "avi" | "swf"),
             )
         }
-        // Inalcanzable: `fetch` descompone «todas» antes de llegar aquí.
-        Source::Todas => return None,
+        // Inalcanzable: `fetch` descompone «todas» y E-Hentai antes.
+        Source::Todas | Source::EHentai => return None,
     };
     if view.is_empty() {
         return None;
@@ -474,10 +641,11 @@ mod tests {
         assert_eq!(mezcla[0].fuente, Source::Xbooru);
     }
 
-    /// El selector ofrece «todas» y las 5 fuentes; el selftest, solo las 5.
+    /// El selector ofrece «todas» + E-Hentai + las 5 fuentes; el selftest
+    /// base (y «todas»), solo los 5 boorus.
     #[test]
     fn combo_con_todas_y_all_sin_todas() {
-        assert_eq!(Source::EN_COMBO.len(), 6);
+        assert_eq!(Source::EN_COMBO.len(), 7);
         assert_eq!(Source::EN_COMBO[0], Source::Todas);
         assert_eq!(Source::ALL.len(), 5);
         assert!(!Source::ALL.contains(&Source::Todas));
@@ -486,5 +654,63 @@ mod tests {
             assert!(!s.label().is_empty());
             assert!(!s.ayuda().is_empty());
         }
+    }
+
+    /// E-Hentai: una fila REAL del listado → una galería completa.
+    #[test]
+    fn eh_busqueda_parsea_fila_real() {
+        let html = r#"<div class="glthumb" id="it4357143" style=""><div><img style="" alt="[Ekynoxe] Grilfriend Revenge Español" title="[Ekynoxe] Grilfriend Revenge Español" src="https://ehgt.org/w/02/520/57298-3wtsf22q.webp" /></div><div><div><div class="cn ct2" >Doujinshi</div><div  id="postedpop_4357143">2026-11-25 23:39</div></div><div><div class="ir" style=""></div><div>53 pages</div></div></div></div><div><div  id="posted_4357143">2026-11-25 23:39</div><div class="ir" style=""></div><div class="gldown"><a href="https://e-hentai.org/gallerytorrents.php?gid=4357143&amp;t=571e08f874"  rel="nofollow"><img src="https://ehgt.org/g/t.png" alt="T" title="Show torrents" /></a></div></div></td><td class="gl3c glname"  ><a href="https://e-hentai.org/g/4357143/571e08f874/"><div class="glink">[Ekynoxe] Grilfriend Revenge Español</div><div><div class="gt" title="language:spanish">spanish</div><div class="gt" title="language:translated">translated</div><div class="gt" title="artist:ekynoxe">ekynoxe</div><div class="gt" title="female:femdom">f:femdom</div></div></a></td><td class="gl4c glhide"><div><a href="https://e-hentai.org/uploader/Dios+J">Dios J</a></div><div>53 pages</div></td></tr><tr>"#;
+        let gals = parse_eh_busqueda(html);
+        assert_eq!(gals.len(), 1, "una fila = una galería");
+        let g = &gals[0];
+        assert_eq!(g.id, 4357143);
+        assert_eq!(g.fuente, Source::EHentai);
+        assert_eq!(g.view, "https://e-hentai.org/g/4357143/571e08f874/");
+        assert!(g.thumb.starts_with("https://ehgt.org/"), "{}", g.thumb);
+        assert!(g.tags.contains("language:spanish"), "{}", g.tags);
+        assert!(g.tags.contains("Ekynoxe"), "{}", g.tags);
+        // Sin votos, sin vídeo y sin imagen propia: se resuelve al abrirla.
+        assert_eq!(g.score, 0);
+        assert!(!g.is_video);
+        assert!(g.full.is_empty());
+        assert!(g.width == 0 && g.height == 0);
+    }
+
+    /// Páginas `/s/` de una galería y su total («of 53 images»).
+    #[test]
+    fn eh_paginas_y_total() {
+        let html = r#"Showing 1 - 20 of 53 images href="https://e-hentai.org/s/02f6854f8b/4357143-1" href="https://e-hentai.org/s/e09ea61faa/4357143-2" href="https://e-hentai.org/s/9e2b218ba1/4357143-3""#;
+        let paginas = parse_eh_paginas(html);
+        assert_eq!(paginas.len(), 3);
+        assert_eq!(paginas[0], "https://e-hentai.org/s/02f6854f8b/4357143-1");
+        assert_eq!(paginas[2], "https://e-hentai.org/s/9e2b218ba1/4357143-3");
+        assert_eq!(parse_eh_total(html), Some(53));
+    }
+
+    /// La URL de imagen se extrae en el momento: lleva keystamp y caduca,
+    /// así que nunca se guarda (ni se cachea) — solo se pide y se usa.
+    #[test]
+    fn eh_imagen_fresca() {
+        let html = r#"id="img" src="https://zpymmbh.deospqqoeghh.hath.network/h/02f6854f8b60249b2f0a23e607a0c0a32b2f1829-72108-896-1280-wbp/keystamp=1795658100-61bf3bac4f;fileindex=252057298;xres=org/202606231559181.webp""#;
+        let src = parse_eh_imagen(html).expect("hay id=img");
+        assert!(src.contains("keystamp="), "{src}");
+        assert!(src.ends_with(".webp"), "{src}");
+        // Nada de qué agarrarse → None, sin inventar URLs.
+        assert!(parse_eh_imagen("<html><body>404</body></html>").is_none());
+        assert!(parse_eh_paginas("<html></html>").is_empty());
+        assert!(parse_eh_total("sin datos").is_none());
+        assert!(parse_eh_busqueda("").is_empty());
+        // El icono de torrents (g/t.png) no se cuela como miniatura.
+        let sin_thumb = r#"<div class="glthumb"><img src="https://ehgt.org/g/t.png" /></div>"#;
+        assert!(parse_eh_busqueda(sin_thumb).is_empty());
+    }
+
+    /// E-Hentai está en el selector pero FUERA de «todas» (5 boorus) y
+    /// del bucle base del selftest.
+    #[test]
+    fn eh_fuera_de_todas() {
+        assert!(!Source::ALL.contains(&Source::EHentai));
+        assert!(Source::EN_COMBO.contains(&Source::EHentai));
+        assert_ne!(Source::Todas, Source::EHentai);
     }
 }

@@ -42,6 +42,24 @@ pub enum ViewJob {
         id: u64,
         url: String,
     },
+    /// E-Hentai: pide un bloque de páginas de la galería (`?p=bloque`)
+    /// y devuelve las URLs `/s/` de sus imágenes.
+    EhGaleria {
+        gen_id: u64,
+        id: u64,
+        url: String,
+        bloque: usize,
+    },
+    /// E-Hentai: resuelve la URL fresca de una imagen (`/s/` → `src`)
+    /// y la baja. La URL de imagen caduca: no se guarda nunca.
+    EhImagen { gen_id: u64, id: u64, url: String },
+    /// E-Hentai: guarda la página actual (misma resolución de URL que
+    /// `EhImagen`, pero escribe en disco).
+    SaveEh {
+        gen_id: u64,
+        url: String,
+        base: String,
+    },
     Save {
         gen_id: u64,
         url: String,
@@ -81,6 +99,14 @@ pub enum Msg {
         id: u64,
         image: image::RgbaImage,
         bytes: Vec<u8>,
+    },
+    /// E-Hentai: URLs de un bloque de la galería y total de imágenes.
+    EhGaleria {
+        gen_id: u64,
+        id: u64,
+        bloque: usize,
+        urls: Vec<String>,
+        total: Option<usize>,
     },
     Saved {
         gen_id: u64,
@@ -141,6 +167,15 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(30))
         .build()
+}
+
+/// Pausa entre peticiones a E-Hentai (cortesía: sin API ni login).
+const PAUSA_EH: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Baja una página HTML (usa la caché por URL de `fetch_bytes`).
+fn fetch_text(a: &ureq::Agent, url: &str) -> Result<String> {
+    let b = fetch_bytes(a, url, true)?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
 pub fn fetch_bytes(a: &ureq::Agent, url: &str, use_cache: bool) -> Result<Vec<u8>> {
@@ -376,27 +411,11 @@ pub fn spawn_search_thread(
     });
 }
 
-/// Codificación mínima para la consulta del autocompletado.
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*' | '.') {
-            out.push(c);
-        } else {
-            let mut buf = [0u8; 4];
-            for b in c.encode_utf8(&mut buf).as_bytes() {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
-    }
-    out
-}
-
 /// Autocompletado de tags vía Danbooru: nombre + número de posts.
 fn suggest(agent: &ureq::Agent, text: &str) -> Result<Vec<(String, i64)>> {
     let url = format!(
         "https://danbooru.donmai.us/tags.json?search[name_matches]={}*&limit=8",
-        url_encode(&text.trim().to_lowercase())
+        booru::url_encode(&text.trim().to_lowercase())
     );
     let v: serde_json::Value = agent
         .get(&url)
@@ -542,6 +561,70 @@ pub fn spawn_view_thread(
                     send_view_result(&tx, gen_id, res);
                     ctx.request_repaint();
                 }
+                ViewJob::EhGaleria {
+                    gen_id,
+                    id,
+                    url,
+                    bloque,
+                } => {
+                    // Cortesía con el servidor: una petición cada poco.
+                    std::thread::sleep(PAUSA_EH);
+                    let res = (|| -> Result<Msg> {
+                        let u = if bloque == 0 {
+                            url
+                        } else {
+                            format!("{url}?p={bloque}")
+                        };
+                        let html = fetch_text(&agent, &u)?;
+                        let urls = booru::parse_eh_paginas(&html);
+                        let total = booru::parse_eh_total(&html);
+                        Ok(Msg::EhGaleria {
+                            gen_id,
+                            id,
+                            bloque,
+                            urls,
+                            total,
+                        })
+                    })();
+                    send_view_result(&tx, gen_id, res);
+                    ctx.request_repaint();
+                }
+                ViewJob::EhImagen { gen_id, id, url } => {
+                    std::thread::sleep(PAUSA_EH);
+                    let res = (|| -> Result<Msg> {
+                        // La página /s/ es estable: la imagen detrás caduca
+                        // (keystamp), así que se pide SIN caché.
+                        let html = fetch_text(&agent, &url)?;
+                        let src =
+                            booru::parse_eh_imagen(&html).context("sin imagen en la página")?;
+                        std::thread::sleep(PAUSA_EH);
+                        let b = fetch_bytes(&agent, &src, false)?;
+                        let img = decode_capped(&b, 4096)?;
+                        Ok(Msg::Full {
+                            gen_id,
+                            fuente: Source::EHentai,
+                            id,
+                            image: img,
+                            bytes: b,
+                        })
+                    })();
+                    send_view_result(&tx, gen_id, res);
+                    ctx.request_repaint();
+                }
+                ViewJob::SaveEh { gen_id, url, base } => {
+                    std::thread::sleep(PAUSA_EH);
+                    let res = (|| -> Result<Msg> {
+                        let html = fetch_text(&agent, &url)?;
+                        let src =
+                            booru::parse_eh_imagen(&html).context("sin imagen en la página")?;
+                        std::thread::sleep(PAUSA_EH);
+                        let b = fetch_bytes(&agent, &src, false)?;
+                        let path = write_picture(&b, &base)?;
+                        Ok(Msg::Saved { gen_id, path })
+                    })();
+                    send_view_result(&tx, gen_id, res);
+                    ctx.request_repaint();
+                }
                 ViewJob::Save { gen_id, url, base } => {
                     let res = fetch_bytes(&agent, &url, true)
                         .and_then(|b| write_picture(&b, &base))
@@ -609,6 +692,55 @@ pub fn selftest() -> Result<()> {
         // Orden por puntaje, donde la fuente lo soporta.
         let top = booru::fetch(&a, s, tag, 0, Rating::Todo, Sort::Puntaje)?;
         println!("  orden por puntaje: {} posts", top.len());
+    }
+
+    // E-Hentai: búsqueda → galería → página de imagen → imagen.
+    let gals = booru::fetch(
+        &a,
+        Source::EHentai,
+        "femboy",
+        0,
+        Rating::Todo,
+        Sort::Reciente,
+    )?;
+    println!("E-Hentai: {} galerías", gals.len());
+    if let Some(g) = gals.first() {
+        let html = fetch_text(&a, &g.view)?;
+        let paginas = booru::parse_eh_paginas(&html);
+        let total = booru::parse_eh_total(&html);
+        println!(
+            "  galería #{}: {} páginas visibles de {total:?}",
+            g.id,
+            paginas.len()
+        );
+        if let Some(url) = paginas.first() {
+            std::thread::sleep(PAUSA_EH);
+            let pag = fetch_text(&a, url)?;
+            let src = booru::parse_eh_imagen(&pag).context("sin imagen en la página")?;
+            std::thread::sleep(PAUSA_EH);
+            let b = fetch_bytes(&a, &src, false)?;
+            let img = decode_capped(&b, 4096)?;
+            println!(
+                "  imagen: {}x{} ({} KiB)",
+                img.width(),
+                img.height(),
+                b.len() / 1024
+            );
+            let path = write_picture(&b, "selftest_ehentai")?;
+            println!("  disco: {path}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    // «solo seguro» debe rechazarse: E-Hentai es contenido adulto.
+    if let Err(e) = booru::fetch(
+        &a,
+        Source::EHentai,
+        "femboy",
+        0,
+        Rating::Seguro,
+        Sort::Reciente,
+    ) {
+        println!("  contenido seguro rechazado: {e}");
     }
 
     // Exportación de favoritas: 9:16 + 1080p sobre una imagen generada.
