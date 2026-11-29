@@ -144,7 +144,8 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 
 **Visor**
 - `←` `→` — imagen anterior / siguiente (en E-Hentai: página de la
-  galería; al terminar, la siguiente galería)
+  galería —las siguientes vienen precargadas—; al terminar, la
+  siguiente galería)
 - rueda del ratón — zoom · arrastrar — mover
 - `+` `-` — zoom · `0` / `r` — reset
 - `F` — favorita · `S` — guardar la imagen
@@ -178,3 +179,5 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       sobre sus páginas, idioma con combo propio)
 - [x] M23 — v0.5: `install.sh` (user / --system / --dev / --uninstall),
       iconos en `assets/` e instalación en el README
+- [x] M24 — precarga en E-Hentai: las siguientes páginas se bajan por
+      adelantado (→ y ← al instante) y el bloque `?p` se pide solo

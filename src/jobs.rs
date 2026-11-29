@@ -52,7 +52,14 @@ pub enum ViewJob {
     },
     /// E-Hentai: resuelve la URL fresca de una imagen (`/s/` → `src`)
     /// y la baja. La URL de imagen caduca: no se guarda nunca.
-    EhImagen { gen_id: u64, id: u64, url: String },
+    /// `idx` es la página dentro de la galería: la respuesta puede
+    /// aterrizar en la caché de precarga aunque no sea la visible.
+    EhImagen {
+        gen_id: u64,
+        id: u64,
+        idx: usize,
+        url: String,
+    },
     /// E-Hentai: guarda la página actual (misma resolución de URL que
     /// `EhImagen`, pero escribe en disco).
     SaveEh {
@@ -107,6 +114,28 @@ pub enum Msg {
         bloque: usize,
         urls: Vec<String>,
         total: Option<usize>,
+    },
+    /// E-Hentai: falló un bloque de URLs (visible o pedido por adelantado).
+    EhGaleriaFail {
+        gen_id: u64,
+        id: u64,
+        msg: String,
+    },
+    /// E-Hentai: página `idx` de la galería `id` descargada. Si no es la
+    /// visible, va parar a la caché de precarga.
+    EhPagina {
+        gen_id: u64,
+        id: u64,
+        idx: usize,
+        image: image::RgbaImage,
+        bytes: Vec<u8>,
+    },
+    /// E-Hentai: falló la página `idx` (la visible o una de precarga).
+    EhPaginaFail {
+        gen_id: u64,
+        id: u64,
+        idx: usize,
+        msg: String,
     },
     Saved {
         gen_id: u64,
@@ -569,7 +598,7 @@ pub fn spawn_view_thread(
                 } => {
                     // Cortesía con el servidor: una petición cada poco.
                     std::thread::sleep(PAUSA_EH);
-                    let res = (|| -> Result<Msg> {
+                    let res = (|| -> Result<(Vec<String>, Option<usize>)> {
                         let u = if bloque == 0 {
                             url
                         } else {
@@ -578,20 +607,38 @@ pub fn spawn_view_thread(
                         let html = fetch_text(&agent, &u)?;
                         let urls = booru::parse_eh_paginas(&html);
                         let total = booru::parse_eh_total(&html);
-                        Ok(Msg::EhGaleria {
-                            gen_id,
-                            id,
-                            bloque,
-                            urls,
-                            total,
-                        })
+                        Ok((urls, total))
                     })();
-                    send_view_result(&tx, gen_id, res);
+                    match res {
+                        Ok((urls, total)) => {
+                            let _ = tx.send(Msg::EhGaleria {
+                                gen_id,
+                                id,
+                                bloque,
+                                urls,
+                                total,
+                            });
+                        }
+                        Err(e) => {
+                            // Error propio: no tira abajo lo que el usuario
+                            // esté mirando (Msg::Fail es para el visor).
+                            let _ = tx.send(Msg::EhGaleriaFail {
+                                gen_id,
+                                id,
+                                msg: format!("{e:#}"),
+                            });
+                        }
+                    }
                     ctx.request_repaint();
                 }
-                ViewJob::EhImagen { gen_id, id, url } => {
+                ViewJob::EhImagen {
+                    gen_id,
+                    id,
+                    idx,
+                    url,
+                } => {
                     std::thread::sleep(PAUSA_EH);
-                    let res = (|| -> Result<Msg> {
+                    let res = (|| -> Result<(image::RgbaImage, Vec<u8>)> {
                         // La página /s/ es estable: la imagen detrás caduca
                         // (keystamp), así que se pide SIN caché.
                         let html = fetch_text(&agent, &url)?;
@@ -600,15 +647,27 @@ pub fn spawn_view_thread(
                         std::thread::sleep(PAUSA_EH);
                         let b = fetch_bytes(&agent, &src, false)?;
                         let img = decode_capped(&b, 4096)?;
-                        Ok(Msg::Full {
-                            gen_id,
-                            fuente: Source::EHentai,
-                            id,
-                            image: img,
-                            bytes: b,
-                        })
+                        Ok((img, b))
                     })();
-                    send_view_result(&tx, gen_id, res);
+                    match res {
+                        Ok((image, bytes)) => {
+                            let _ = tx.send(Msg::EhPagina {
+                                gen_id,
+                                id,
+                                idx,
+                                image,
+                                bytes,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::EhPaginaFail {
+                                gen_id,
+                                id,
+                                idx,
+                                msg: format!("{e:#}"),
+                            });
+                        }
+                    }
                     ctx.request_repaint();
                 }
                 ViewJob::SaveEh { gen_id, url, base } => {

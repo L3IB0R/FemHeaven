@@ -225,11 +225,43 @@ fn cierra_visores_fav(tab: Tab, view_idx: Option<usize>, fav_len: usize) -> bool
     tab == Tab::Favoritas && view_idx.is_some_and(|idx| idx >= fav_len)
 }
 
+/// Páginas siguientes que conviene pedir al mostrar la `idx` de una
+/// galería con `conocidas` URLs ya descargadas (la ventana es corta:
+/// solo las que existen; las que falten vendrán con el bloque `?p=`).
+fn paginas_a_precargar(idx: usize, conocidas: usize) -> Vec<usize> {
+    (1..=EH_ADELANTE)
+        .map(|d| idx + d)
+        .filter(|&i| i < conocidas)
+        .collect()
+}
+
+/// La caché solo retiene la página anterior (para ← instantáneo) y las
+/// `EH_ADELANTE` siguientes: sin esto crecería sin límite con la galería.
+fn en_ventana_cache(i: usize, idx: usize) -> bool {
+    i + 1 >= idx && i <= idx + EH_ADELANTE
+}
+
+#[derive(Clone)]
 struct Tex {
     handle: egui::TextureHandle,
     w: usize,
     h: usize,
 }
+
+/// Página de E-Hentai ya descargada: textura lista para pintar y los
+/// bytes originales (para guardarla o hacerla favorita sin volver a red).
+struct EhCache {
+    tex: Tex,
+    bytes: Vec<u8>,
+}
+
+/// Páginas hacia delante que se precargan al mostrar una; la anterior
+/// también se guarda (se recorre en ambos sentidos).
+const EH_ADELANTE: usize = 2;
+
+/// Peticiones de página en vuelo a la vez, contando la visible. Con 2
+/// la precarga avanza página a página sin dejar la cola saturada.
+const EH_EN_VUELO: usize = 2;
 
 pub struct FemApp {
     ctx: egui::Context,
@@ -306,6 +338,17 @@ pub struct FemApp {
     eh_clave: Option<u64>,
     /// Hay que avanzar a la primera página del bloque en curso.
     eh_pendiente: bool,
+    /// Páginas ya descargadas de la galería (índice → textura + bytes):
+    /// al cambiar de página se pinta al instante en vez de esperar a red.
+    eh_cache: HashMap<usize, EhCache>,
+    /// Índice de la página pintada ahora (al cambiar se guarda en la
+    /// caché para que el ← vuelva a ser instantáneo).
+    eh_visible: Option<usize>,
+    /// Páginas cuya petición está en vuelo (evita pedirlas dos veces).
+    eh_pidiendo: HashSet<usize>,
+    /// Un bloque de URLs (`?p=N`) está en camino, pedido por la precarga
+    /// o por el usuario al llegar al final de los conocidos.
+    eh_bloque_pidiendo: bool,
     /// Guardar la primera galería pedida (S desde la cuadrícula).
     eh_guardar: bool,
     eh_guardar_base: String,
@@ -440,6 +483,10 @@ impl FemApp {
             eh_bloque: 0,
             eh_clave: None,
             eh_pendiente: false,
+            eh_cache: HashMap::new(),
+            eh_visible: None,
+            eh_pidiendo: HashSet::new(),
+            eh_bloque_pidiendo: false,
             eh_guardar: false,
             eh_guardar_base: String::new(),
             foco_antes: None,
@@ -680,6 +727,7 @@ impl FemApp {
                     if debug {
                         eprintln!("[fh] galería #{id} bloque {bloque}: {} págs", urls.len());
                     }
+                    self.eh_bloque_pidiendo = false;
                     if let Some(t) = total {
                         self.eh_total = Some(t);
                     }
@@ -719,8 +767,85 @@ impl FemApp {
                             self.eh_pendiente = false;
                             self.eh_idx = base;
                             self.cargar_pagina_eh();
+                        } else {
+                            // Bloque pedido por la precarga: con las URLs
+                            // nuevas ya se puede seguir bajando páginas.
+                            self.eh_precargar();
                         }
                     }
+                }
+                Msg::EhGaleriaFail { gen_id, id, msg }
+                    if gen_id == self.gen_id && self.eh_clave == Some(id) =>
+                {
+                    self.eh_bloque_pidiendo = false;
+                    if self.eh_pendiente {
+                        // El usuario esperaba ese bloque para avanzar.
+                        self.eh_pendiente = false;
+                        self.full_loading = false;
+                        self.status = format!("galería #{id}: {msg}");
+                    } else if debug {
+                        eprintln!("[fh] bloque precargado falló: {msg}");
+                    }
+                }
+                Msg::EhPagina {
+                    gen_id,
+                    id,
+                    idx,
+                    image,
+                    bytes,
+                } if gen_id == self.gen_id && self.eh_clave == Some(id) => {
+                    self.eh_pidiendo.remove(&idx);
+                    let (w, h) = (image.width() as usize, image.height() as usize);
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], image.as_raw());
+                    let handle = self.ctx.load_texture(
+                        format!("eh-{id}-{idx}"),
+                        ci,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    let tex = Tex { handle, w, h };
+                    if self.eh_idx == idx {
+                        // Es la visible: se pinta ya (también si acaba de
+                        // cambiar de página mientras esta llegaba).
+                        self.full = Some(tex);
+                        self.full_bytes = Some(bytes);
+                        self.eh_visible = Some(idx);
+                        self.full_loading = false;
+                        self.status = match self.eh_total {
+                            Some(t) => format!("página {}/{t}", idx + 1),
+                            None => format!("página {}", idx + 1),
+                        };
+                        if debug {
+                            eprintln!("[fh] página {idx} lista");
+                        }
+                    } else if en_ventana_cache(idx, self.eh_idx) {
+                        // Precarga: queda guardada para el siguiente →.
+                        self.eh_cache.insert(idx, EhCache { tex, bytes });
+                        if debug {
+                            eprintln!("[fh] página {idx} precargada");
+                        }
+                    }
+                    // La ventana se recorta y la cadena de precarga sigue.
+                    self.eh_podar();
+                    self.eh_precargar();
+                }
+                Msg::EhPaginaFail {
+                    gen_id,
+                    id,
+                    idx,
+                    msg,
+                } if gen_id == self.gen_id && self.eh_clave == Some(id) => {
+                    self.eh_pidiendo.remove(&idx);
+                    if self.eh_idx == idx {
+                        self.full_loading = false;
+                        self.status = format!("página {}: {msg}", idx + 1);
+                        if debug {
+                            eprintln!("[fh] página {idx} falló: {msg}");
+                        }
+                    } else if debug {
+                        eprintln!("[fh] precarga {idx} falló: {msg}");
+                    }
+                    // Cadena de precarga: la que falló no corta las demás.
+                    self.eh_precargar();
                 }
                 Msg::Saved { gen_id, path } if gen_id == self.gen_id => {
                     if debug {
@@ -1079,6 +1204,10 @@ impl FemApp {
         self.eh_mas = true;
         self.eh_bloque = 1;
         self.eh_pendiente = false;
+        self.eh_cache.clear();
+        self.eh_visible = None;
+        self.eh_pidiendo.clear();
+        self.eh_bloque_pidiendo = false;
         self.eh_clave = Some(p.id);
         self.eh_url = p.view.clone();
         self.full = None;
@@ -1096,24 +1225,110 @@ impl FemApp {
     }
 
     /// Descarga la página `eh_idx` de la galería (URL fresca cada vez).
+    /// Si ya estaba precargada se pinta al instante, sin tocar la red.
     fn cargar_pagina_eh(&mut self) {
-        let (Some(id), Some(url)) = (self.eh_clave, self.eh_urls.get(self.eh_idx).cloned()) else {
+        if self.eh_clave.is_none() {
             return;
-        };
+        }
+        // La página que se deja atrás se queda en la caché: el ← la
+        // volverá a mostrar sin tocar la red.
+        if let (Some(prev), Some(tex), Some(bytes)) = (
+            self.eh_visible.take(),
+            self.full.take(),
+            self.full_bytes.take(),
+        ) && en_ventana_cache(prev, self.eh_idx)
+        {
+            self.eh_cache.insert(prev, EhCache { tex, bytes });
+        }
         self.detener_video();
         self.menu_video = false;
-        self.full = None;
-        self.full_bytes = None;
-        self.full_loading = true;
-        self.status = match self.eh_total {
+        let texto = match self.eh_total {
             Some(t) => format!("página {}/{t}…", self.eh_idx + 1),
             None => format!("página {}…", self.eh_idx + 1),
         };
-        let _ = self.tx_view.send(ViewJob::EhImagen {
-            gen_id: self.gen_id,
-            id,
-            url,
-        });
+        if let Some(c) = self.eh_cache.remove(&self.eh_idx) {
+            // Precargada por la ventana anterior: ni una petición.
+            if std::env::var_os("FH_DEBUG").is_some() {
+                eprintln!("[fh] página {} desde caché", self.eh_idx);
+            }
+            self.full = Some(c.tex);
+            self.full_bytes = Some(c.bytes);
+            self.eh_visible = Some(self.eh_idx);
+            self.full_loading = false;
+            self.status = texto;
+            self.eh_podar();
+            self.eh_precargar();
+            return;
+        }
+        let (Some(id), Some(url)) = (self.eh_clave, self.eh_urls.get(self.eh_idx).cloned()) else {
+            return;
+        };
+        self.full = None;
+        self.full_bytes = None;
+        self.full_loading = true;
+        self.status = texto;
+        // Si esa página ya está en vuelo (precarga), no se vuelve a pedir:
+        // la respuesta en camino la mostrará al llegar.
+        if self.eh_pidiendo.insert(self.eh_idx) {
+            let _ = self.tx_view.send(ViewJob::EhImagen {
+                gen_id: self.gen_id,
+                id,
+                idx: self.eh_idx,
+                url,
+            });
+        }
+        self.eh_precargar();
+    }
+
+    /// Pide por adelantado las siguientes páginas y, si faltan URLs,
+    /// el bloque `?p=N` que las traerá. Tope corto de peticiones en
+    /// vuelo (incluida la visible): no se satura a E-Hentai ni a la
+    /// cola del visor, y la cadena se sostiene sola al llegar cada una.
+    fn eh_precargar(&mut self) {
+        let Some(id) = self.eh_clave else { return };
+        for idx in paginas_a_precargar(self.eh_idx, self.eh_urls.len()) {
+            if self.eh_pidiendo.len() >= EH_EN_VUELO {
+                break;
+            }
+            if self.eh_cache.contains_key(&idx) || self.eh_pidiendo.contains(&idx) {
+                continue;
+            }
+            let Some(url) = self.eh_urls.get(idx).cloned() else {
+                continue;
+            };
+            self.eh_pidiendo.insert(idx);
+            let _ = self.tx_view.send(ViewJob::EhImagen {
+                gen_id: self.gen_id,
+                id,
+                idx,
+                url,
+            });
+        }
+        // La página siguiente no tiene URL: hay que traer el bloque que
+        // viene (si no, el → del usuario tendría que esperar a red).
+        if self.eh_mas
+            && !self.eh_pendiente
+            && !self.eh_bloque_pidiendo
+            && self.eh_idx + 1 >= self.eh_urls.len()
+        {
+            self.eh_bloque_pidiendo = true;
+            if std::env::var_os("FH_DEBUG").is_some() {
+                eprintln!("[fh] bloque {} pedido por precarga", self.eh_bloque);
+            }
+            let _ = self.tx_view.send(ViewJob::EhGaleria {
+                gen_id: self.gen_id,
+                id,
+                url: self.eh_url.clone(),
+                bloque: self.eh_bloque,
+            });
+        }
+    }
+
+    /// La caché solo retiene la ventana de la página visible: sin esto
+    /// crecería sin límite (texturas + bytes) al recorrer la galería.
+    fn eh_podar(&mut self) {
+        let idx = self.eh_idx;
+        self.eh_cache.retain(|&i, _| en_ventana_cache(i, idx));
     }
 
     /// Flecha derecha dentro de una galería: siguiente página; al acabar,
@@ -1128,12 +1343,14 @@ impl FemApp {
             self.eh_idx += 1;
             self.cargar_pagina_eh();
         } else if self.eh_mas && !self.eh_pendiente {
-            // Faltan páginas: pedir el siguiente bloque de 20 y avanzar
-            // cuando llegue (eh_pendiente).
+            // Faltan páginas. Si el bloque ya viene pedido (precarga),
+            // solo hace falta esperar a que llegue y avanzar con él.
             self.eh_pendiente = true;
             self.full_loading = true;
             self.status = "cargando más páginas…".into();
-            if let Some(id) = self.eh_clave {
+            if !self.eh_bloque_pidiendo
+                && let Some(id) = self.eh_clave
+            {
                 let _ = self.tx_view.send(ViewJob::EhGaleria {
                     gen_id: self.gen_id,
                     id,
@@ -1200,6 +1417,10 @@ impl FemApp {
         self.eh_url.clear();
         self.eh_clave = None;
         self.eh_pendiente = false;
+        self.eh_cache.clear();
+        self.eh_visible = None;
+        self.eh_pidiendo.clear();
+        self.eh_bloque_pidiendo = false;
         self.eh_total = None;
         self.eh_mas = false;
     }
@@ -3663,5 +3884,34 @@ mod tests {
         assert!(!cierra_visores_fav(Tab::Galeria, None, 0));
         // Favoritas vacío con visor abierto: se cierra.
         assert!(cierra_visores_fav(Tab::Favoritas, Some(0), 0));
+    }
+
+    /// La precarga pide solo las páginas siguientes que ya tienen URL
+    /// conocida: ni se pasa, ni pide la actual, ni se sale del rango (v0.6).
+    #[test]
+    fn precarga_solo_las_siguientes() {
+        // En la página 0 con 10 URLs: las dos siguientes.
+        assert_eq!(paginas_a_precargar(0, 10), vec![1, 2]);
+        // A dos de la última: solo la inmediata (la otra aún no existe).
+        assert_eq!(paginas_a_precargar(7, 9), vec![8]);
+        // En la última conocida: nada que pedir (vendrá con el bloque).
+        assert_eq!(paginas_a_precargar(8, 9), Vec::<usize>::new());
+        // Galería de una página (o recién abierta): nada, sin panic.
+        assert_eq!(paginas_a_precargar(0, 1), Vec::<usize>::new());
+        assert_eq!(paginas_a_precargar(0, 0), Vec::<usize>::new());
+    }
+
+    /// La caché solo retiene la ventana de la visible: la anterior (para
+    /// el ←) y las dos siguientes; fuera de ahí se poda.
+    #[test]
+    fn ventana_cache_corta() {
+        assert!(en_ventana_cache(4, 5)); // la anterior
+        assert!(en_ventana_cache(7, 5)); // +2, el borde
+        assert!(!en_ventana_cache(3, 5)); // demasiado atrás
+        assert!(!en_ventana_cache(8, 5)); // demasiado adelante
+        // Página 0: no hay anterior y no se desborda el usize.
+        assert!(en_ventana_cache(0, 0));
+        assert!(en_ventana_cache(2, 0));
+        assert!(!en_ventana_cache(3, 0));
     }
 }
