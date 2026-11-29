@@ -26,12 +26,15 @@ hecho a tu gusto. Hecho en Rust + egui.
 | **E-Hentai** | Cómics y doujinshi: cada tarjeta es una **galería completa** |
 
 Con **E-Hentai** las flechas `→` `←` recorren las **páginas** de la galería
-abierta (se piden bloques de 20 sobre la marcha) y al terminar se salta a
-la siguiente galería de la cuadrícula. El combo de **idioma** (`español`,
-`english`, `translated`…) solo aparece con esta fuente; las URLs de imagen
-caducan, así que se piden siempre frescas. **todas** no la incluye: esa
-opción es solo los 5 boorus. El botón `?` de la barra explica qué trae
-cada fuente.
+abierta (las siguientes vienen precargadas y los bloques de 20 se piden
+sobre la marcha) y al terminar se salta a la siguiente galería de la
+cuadrícula. El botón `⤓ galería` —o la tecla `D`— **descarga la galería
+completa** en `descargas/` con el progreso en el propio botón; si lo
+cortas, al retomarlo sigue donde estaba porque lo ya guardado se salta.
+El combo de **idioma** (`español`, `english`, `translated`…) solo aparece
+con esta fuente; las URLs de imagen caducan, así que se piden siempre
+frescas. **todas** no la incluye: esa opción es solo los 5 boorus. El
+botón `?` de la barra explica qué trae cada fuente.
 
 Búsqueda por tags con **autocompletado** (Danbooru), **chips** para quitar
 tags de un clic, **Enter busca lo escrito**, filtro de contenido
@@ -149,6 +152,7 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - rueda del ratón — zoom · arrastrar — mover
 - `+` `-` — zoom · `0` / `r` — reset
 - `F` — favorita · `S` — guardar la imagen
+- `D` — descargar la galería completa (E-Hentai; otra vez para cortar)
 - `Espacio` — pausa / reproducir el vídeo · clic en la barra — saltar
 - `⋯` — abrir el vídeo fuera (reproductor del sistema / mpv / ffplay)
 - `Esc` — volver
@@ -181,3 +185,5 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       iconos en `assets/` e instalación en el README
 - [x] M24 — precarga en E-Hentai: las siguientes páginas se bajan por
       adelantado (→ y ← al instante) y el bloque `?p` se pide solo
+- [x] M25 — descarga completa de la galería (botón `⤓` / tecla `D`) con
+      progreso, reanudación por disco y bloques pedidos solos

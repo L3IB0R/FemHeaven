@@ -255,6 +255,21 @@ struct EhCache {
     bytes: Vec<u8>,
 }
 
+/// Descarga de la galería completa en curso (M25): una página cada vez
+/// por la cola del visor, saltando lo que ya esté en disco (reanuda
+/// aunque se corte y se vuelva a abrir la galería).
+struct EhBajar {
+    /// Base sin número de página: `ehentai_4362466` (cada página es
+    /// `…-p001.ext`), estable entre sesiones para poder reanudar.
+    base: String,
+    /// Próxima página a intentar.
+    idx: usize,
+    /// Páginas ya en disco (incluidas las que ya estaban al empezar).
+    hechas: usize,
+    /// Páginas que fallaron y no se pudieron guardar.
+    fallidas: usize,
+}
+
 /// Páginas hacia delante que se precargan al mostrar una; la anterior
 /// también se guarda (se recorre en ambos sentidos).
 const EH_ADELANTE: usize = 2;
@@ -349,6 +364,8 @@ pub struct FemApp {
     /// Un bloque de URLs (`?p=N`) está en camino, pedido por la precarga
     /// o por el usuario al llegar al final de los conocidos.
     eh_bloque_pidiendo: bool,
+    /// Descarga completa de la galería en curso (None = no hay).
+    eh_bajar: Option<EhBajar>,
     /// Guardar la primera galería pedida (S desde la cuadrícula).
     eh_guardar: bool,
     eh_guardar_base: String,
@@ -487,6 +504,7 @@ impl FemApp {
             eh_visible: None,
             eh_pidiendo: HashSet::new(),
             eh_bloque_pidiendo: false,
+            eh_bajar: None,
             eh_guardar: false,
             eh_guardar_base: String::new(),
             foco_antes: None,
@@ -773,6 +791,11 @@ impl FemApp {
                             self.eh_precargar();
                         }
                     }
+                    // Si la galería se estaba descargando, el bloque nuevo
+                    // es justo lo que necesita para seguir.
+                    if self.eh_bajar.is_some() {
+                        self.eh_bajar_siguiente();
+                    }
                 }
                 Msg::EhGaleriaFail { gen_id, id, msg }
                     if gen_id == self.gen_id && self.eh_clave == Some(id) =>
@@ -785,6 +808,16 @@ impl FemApp {
                         self.status = format!("galería #{id}: {msg}");
                     } else if debug {
                         eprintln!("[fh] bloque precargado falló: {msg}");
+                    }
+                    // Sin bloque no hay descarga posible: se corta aquí y
+                    // se reanuda (los archivos en disco no se repiten).
+                    if self.eh_bajar.is_some() {
+                        self.eh_bajar = None;
+                        self.store.save_perfil();
+                        if debug {
+                            eprintln!("[fh] descarga interrumpida: {msg}");
+                        }
+                        self.status = format!("descarga interrumpida: {msg}");
                     }
                 }
                 Msg::EhPagina {
@@ -846,6 +879,33 @@ impl FemApp {
                     }
                     // Cadena de precarga: la que falló no corta las demás.
                     self.eh_precargar();
+                }
+                Msg::EhBajadaOk { gen_id, id, path }
+                    if gen_id == self.gen_id && self.eh_clave == Some(id) =>
+                {
+                    if debug {
+                        eprintln!("[fh] bajada: {path}");
+                    }
+                    self.store.perfil.stats.guardadas += 1;
+                    if let Some(b) = self.eh_bajar.as_mut() {
+                        b.hechas += 1;
+                    }
+                    self.eh_bajar_siguiente();
+                }
+                Msg::EhBajadaNo {
+                    gen_id,
+                    id,
+                    pag,
+                    msg,
+                } if gen_id == self.gen_id && self.eh_clave == Some(id) => {
+                    // No para la descarga: se anota y se sigue con la
+                    // siguiente página (la fallida se reintenta al
+                    // reanudar, porque no está en disco).
+                    eprintln!("[fh] página {} no guardada: {msg}", pag + 1);
+                    if let Some(b) = self.eh_bajar.as_mut() {
+                        b.fallidas += 1;
+                    }
+                    self.eh_bajar_siguiente();
                 }
                 Msg::Saved { gen_id, path } if gen_id == self.gen_id => {
                     if debug {
@@ -1331,6 +1391,123 @@ impl FemApp {
         self.eh_cache.retain(|&i, _| en_ventana_cache(i, idx));
     }
 
+    // ---------- descarga completa de la galería ----------
+
+    /// Botón ⤓: baja todas las páginas de la galería abierta; si ya
+    /// estaba corriendo, la corta (vuelve a empezar donde estaba).
+    fn eh_bajar_toggle(&mut self) {
+        if let Some(b) = self.eh_bajar.take() {
+            if b.hechas > 0 {
+                self.store.save_perfil();
+            }
+            if std::env::var_os("FH_DEBUG").is_some() {
+                eprintln!("[fh] descarga detenida ({} páginas)", b.hechas);
+            }
+            self.status = format!("descarga detenida: {} páginas en descargas/", b.hechas);
+            return;
+        }
+        let Some(p) = self
+            .view_idx
+            .and_then(|i| self.active_list().get(i).cloned())
+        else {
+            return;
+        };
+        if self.eh_clave.is_none() || self.eh_urls.is_empty() {
+            self.status = "la galería aún no tiene páginas".into();
+            return;
+        }
+        // Base estable por galería (`e-hentai_123`, sin tags): así la
+        // reanudación encuentra lo mismo aunque cambie la búsqueda.
+        let src = p.fuente.label().to_ascii_lowercase().replace('.', "");
+        let base = format!("{src}_{}", p.id);
+        self.eh_bajar = Some(EhBajar {
+            base,
+            idx: 0,
+            hechas: 0,
+            fallidas: 0,
+        });
+        self.status = match self.eh_total {
+            Some(t) => format!("descargando la galería: {t} páginas…"),
+            None => "descargando la galería…".into(),
+        };
+        self.eh_bajar_siguiente();
+    }
+
+    /// Pide la siguiente página de la descarga —o el bloque de URLs que
+    /// falte— y vuelve a llamarse sola al llegar cada página.
+    fn eh_bajar_siguiente(&mut self) {
+        let Some(id) = self.eh_clave else {
+            self.eh_bajar = None;
+            return;
+        };
+        // Salta las que ya están en disco (reanudación) y busca la
+        // próxima que haya que bajar.
+        let pendiente: Option<(usize, String)> = {
+            let Some(b) = self.eh_bajar.as_mut() else {
+                return;
+            };
+            let mut res = None;
+            while b.idx < self.eh_urls.len() {
+                let idx = b.idx;
+                let base = format!("{}-p{:03}", b.base, idx + 1);
+                b.idx += 1;
+                if jobs::ya_guardada(&base) {
+                    b.hechas += 1;
+                    if std::env::var_os("FH_DEBUG").is_some() {
+                        eprintln!("[fh] ya en disco: {base}");
+                    }
+                    continue;
+                }
+                res = Some((idx, base));
+                break;
+            }
+            res
+        };
+        let Some((idx, base)) = pendiente else {
+            // No quedan URLs conocidas: ¿faltan bloques o se acabó?
+            if !self.eh_mas {
+                if let Some(b) = self.eh_bajar.take() {
+                    self.store.save_perfil();
+                    if std::env::var_os("FH_DEBUG").is_some() {
+                        eprintln!(
+                            "[fh] galería completa: {} páginas ({} fallidas)",
+                            b.hechas, b.fallidas
+                        );
+                    }
+                    self.status = if b.fallidas == 0 {
+                        format!("galería guardada: {} páginas en descargas/", b.hechas)
+                    } else {
+                        format!(
+                            "galería guardada: {} páginas ({} fallidas)",
+                            b.hechas, b.fallidas
+                        )
+                    };
+                }
+                return;
+            }
+            // Pide el bloque; al llegar, `Msg::EhGaleria` vuelve a llamar
+            // aquí (o corta la descarga si el bloque falla).
+            if !self.eh_bloque_pidiendo {
+                self.eh_bloque_pidiendo = true;
+                let _ = self.tx_view.send(ViewJob::EhGaleria {
+                    gen_id: self.gen_id,
+                    id,
+                    url: self.eh_url.clone(),
+                    bloque: self.eh_bloque,
+                });
+            }
+            return;
+        };
+        let url = self.eh_urls[idx].clone();
+        let _ = self.tx_view.send(ViewJob::SaveEhPagina {
+            gen_id: self.gen_id,
+            id,
+            pag: idx,
+            url,
+            base,
+        });
+    }
+
     /// Flecha derecha dentro de una galería: siguiente página; al acabar,
     /// la siguiente galería de la cuadrícula.
     fn eh_pag_sig(&mut self) {
@@ -1421,6 +1598,9 @@ impl FemApp {
         self.eh_visible = None;
         self.eh_pidiendo.clear();
         self.eh_bloque_pidiendo = false;
+        // Cerrar el visor corta la descarga completa (si se reabre la
+        // galería, el ⤓ continúa donde estaba: lo hecho sigue en disco).
+        self.eh_bajar = None;
         self.eh_total = None;
         self.eh_mas = false;
     }
@@ -2524,6 +2704,30 @@ impl FemApp {
             export_now = btn.clicked();
         }
 
+        // Descarga completa de la galería (solo E-Hentai): progreso en
+        // el propio botón; un clic corta y empezar de nuevo reanuda.
+        let mut bajar_now = false;
+        if self.eh_clave.is_some() {
+            let x = if self.tab == Tab::Favoritas {
+                area.right() - 276.0
+            } else {
+                area.right() - 138.0
+            };
+            let r = Rect::from_min_size(Pos2::new(x, area.top() + 10.0), Vec2::new(128.0, 30.0));
+            let label = match (&self.eh_bajar, self.eh_total) {
+                (Some(b), Some(t)) => format!("⤓ {}/{}", b.hechas, t),
+                (Some(b), None) => format!("⤓ {}", b.hechas),
+                (None, _) => "⤓ galería".into(),
+            };
+            let btn = ui.put(
+                r,
+                egui::Button::new(RichText::new(label).color(Color32::WHITE))
+                    .fill(Color32::from_black_alpha(190))
+                    .stroke(Stroke::new(1.5, self.accent)),
+            );
+            bajar_now = btn.clicked();
+        }
+
         // teclado (nada si se está escribiendo en un campo)
         if !ui.ctx().egui_wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -2543,6 +2747,9 @@ impl FemApp {
             }
             if ui.input(|i| i.key_pressed(Key::S)) {
                 self.save_post(idx);
+            }
+            if ui.input(|i| i.key_pressed(Key::D)) && self.eh_clave.is_some() {
+                self.eh_bajar_toggle();
             }
             if ui.input(|i| i.key_pressed(Key::Minus)) {
                 self.zoom = (self.zoom * 0.8).clamp(0.1, 16.0);
@@ -2585,6 +2792,9 @@ impl FemApp {
         }
         if export_now {
             self.export_fav(idx);
+        }
+        if bajar_now {
+            self.eh_bajar_toggle();
         }
 
         // HUD inferior

@@ -67,6 +67,16 @@ pub enum ViewJob {
         url: String,
         base: String,
     },
+    /// E-Hentai: baja la página `pag` de la galería para la descarga
+    /// completa (M25). Avisa con `EhBajadaOk`/`EhBajadaNo` para poder
+    /// seguir con la siguiente sin confundirl con un «S» manual.
+    SaveEhPagina {
+        gen_id: u64,
+        id: u64,
+        pag: usize,
+        url: String,
+        base: String,
+    },
     Save {
         gen_id: u64,
         url: String,
@@ -135,6 +145,21 @@ pub enum Msg {
         gen_id: u64,
         id: u64,
         idx: usize,
+        msg: String,
+    },
+    /// E-Hentai: la página `pag` de la descarga completa ya está en disco.
+    EhBajadaOk {
+        gen_id: u64,
+        id: u64,
+        path: String,
+    },
+    /// E-Hentai: la página `pag` de la descarga completa no se pudo
+    /// guardar (no para la descarga: se apunta y se sigue con la
+    /// siguiente).
+    EhBajadaNo {
+        gen_id: u64,
+        id: u64,
+        pag: usize,
         msg: String,
     },
     Saved {
@@ -278,6 +303,24 @@ pub fn write_into(dir: &Path, bytes: &[u8], base: &str) -> Result<PathBuf> {
 pub fn write_picture(bytes: &[u8], base: &str) -> Result<String> {
     let path = write_into(&data::descargas_dir(), bytes, base)?;
     Ok(format!("guardada: {}", path.display()))
+}
+
+/// ¿Existe ya `descargas/<base>.*`? Permite reanudar la descarga de una
+/// galería completa sin volver a pedir por red lo que ya está en disco.
+pub fn ya_guardada(base: &str) -> bool {
+    base_existe(&data::descargas_dir(), base)
+}
+
+/// Igual, pero contra cualquier carpeta (para poder testearlo).
+pub fn base_existe(dir: &Path, base: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.filter_map(|e| e.ok()).any(|e| {
+        e.path()
+            .file_stem()
+            .is_some_and(|s| s == std::ffi::OsStr::new(base))
+    })
 }
 
 /// Exporta una imagen al ratio y la resolución elegidos.
@@ -684,6 +727,39 @@ pub fn spawn_view_thread(
                     send_view_result(&tx, gen_id, res);
                     ctx.request_repaint();
                 }
+                ViewJob::SaveEhPagina {
+                    gen_id,
+                    id,
+                    pag,
+                    url,
+                    base,
+                } => {
+                    std::thread::sleep(PAUSA_EH);
+                    let res = (|| -> Result<String> {
+                        let html = fetch_text(&agent, &url)?;
+                        let src =
+                            booru::parse_eh_imagen(&html).context("sin imagen en la página")?;
+                        std::thread::sleep(PAUSA_EH);
+                        let b = fetch_bytes(&agent, &src, false)?;
+                        write_picture(&b, &base)
+                    })();
+                    // Un fallo puntual no tira abajo la descarga entera:
+                    // la app lo apunta y pasa a la siguiente página.
+                    match res {
+                        Ok(path) => {
+                            let _ = tx.send(Msg::EhBajadaOk { gen_id, id, path });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::EhBajadaNo {
+                                gen_id,
+                                id,
+                                pag,
+                                msg: format!("{e:#}"),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 ViewJob::Save { gen_id, url, base } => {
                     let res = fetch_bytes(&agent, &url, true)
                         .and_then(|b| write_picture(&b, &base))
@@ -819,4 +895,28 @@ pub fn selftest() -> Result<()> {
 
     println!("TODO OK");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La reanudación de la descarga completa detecta lo que ya está en
+    /// disco sin confundir nombres parecidos (v0.6).
+    #[test]
+    fn reanudacion_detecta_lo_ya_guardado() {
+        let dir = std::env::temp_dir().join(format!("fh_test_base_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ehentai_12-p001.jpg"), b"x").unwrap();
+
+        assert!(base_existe(&dir, "ehentai_12-p001"));
+        // Falta: se volverá a pedir.
+        assert!(!base_existe(&dir, "ehentai_12-p002"));
+        // El número no es un prefijo suelto: p001 no cubre a p0012.
+        assert!(!base_existe(&dir, "ehentai_12-p0012"));
+        // La base sin número tampoco cuenta como guardada.
+        assert!(!base_existe(&dir, "ehentai_12"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
