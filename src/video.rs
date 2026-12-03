@@ -8,7 +8,7 @@
 //! Nada de ventanas externas salvo que la persona lo pida a propósito con
 //! [`abrir_con`], que por defecto usa el reproductor del sistema.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -28,6 +28,12 @@ fn debug() -> bool {
 /// Lo que el hilo de vídeo le cuenta a la interfaz.
 pub enum VMsg {
     Estado(String),
+    /// Descarga del archivo en curso: bytes leídos y totales (0 si el
+    /// servidor no dio `Content-Length`).
+    Progreso {
+        hechas: u64,
+        total: u64,
+    },
     Listo {
         w: u32,
         h: u32,
@@ -64,6 +70,9 @@ pub struct Reproductor {
     opaco: Option<bool>,
     /// texto de estado («descargando…», error…); vacío cuando todo va bien.
     pub estado: String,
+    /// Descarga del archivo en marcha: (bytes leídos, total). `None`
+    /// cuando no toca bajar o ya acabó; la interfaz saca la barra.
+    pub bajando: Option<(u64, u64)>,
 
     ctx: egui::Context,
     tx: SyncSender<VMsg>,
@@ -81,8 +90,8 @@ impl Reproductor {
     pub fn arrancar(id: u64, agent: Arc<ureq::Agent>, url: String, ctx: egui::Context) -> Self {
         let (tx, rx) = sync_channel(4);
         let vivo = Arc::new(AtomicBool::new(true));
-        let (tx2, vivo2, ctx2) = (tx.clone(), vivo.clone(), ctx.clone());
-        std::thread::spawn(move || preparar(&agent, &url, &tx2, &vivo2, &ctx2));
+        let (tx2, ctx2) = (tx.clone(), ctx.clone());
+        std::thread::spawn(move || preparar(&agent, &url, &tx2, &ctx2));
         Self {
             id,
             ctx,
@@ -98,6 +107,7 @@ impl Reproductor {
             muted: false,
             opaco: None,
             estado: "descargando el vídeo…".into(),
+            bajando: None,
             archivo: None,
             audio: None,
             t_tick: Instant::now(),
@@ -121,6 +131,7 @@ impl Reproductor {
             iter += 1;
             match msg {
                 VMsg::Estado(e) => self.estado = e,
+                VMsg::Progreso { hechas, total } => self.bajando = Some((hechas, total)),
                 VMsg::Listo { w, h, dur, archivo } => {
                     if debug() {
                         eprintln!("[fh] vídeo listo: {w}x{h}, {dur:.1}s");
@@ -132,12 +143,18 @@ impl Reproductor {
                     }
                     self.archivo = Some(archivo.clone());
                     self.estado.clear();
+                    self.bajando = None;
                     // El reloj empieza aquí: la descarga no cuenta como reproducción.
                     self.t_tick = Instant::now();
                     if self.playing {
                         self.arrancar_decodificador(&archivo, self.pos);
                         self.encender_audio();
-                    } else if self.tex.is_none() {
+                    } else if debug() {
+                        // Pausa durante la descarga: la preparación no se
+                        // corta (el archivo llega igual) y aquí se espera.
+                        eprintln!("[fh] vídeo listo — en pausa, esperando ▶");
+                    }
+                    if !self.playing && self.tex.is_none() {
                         self.estado = "en pausa — pulsa ▶".into();
                     }
                 }
@@ -192,6 +209,7 @@ impl Reproductor {
                         eprintln!("[fh] vídeo error: {e}");
                     }
                     self.estado = e;
+                    self.bajando = None;
                     self.playing = false;
                     self.matar_audio();
                 }
@@ -244,11 +262,33 @@ impl Reproductor {
         self.vivo.store(false, Ordering::Relaxed);
         self.matar_audio();
         self.t_tick = Instant::now();
+        if debug() {
+            eprintln!(
+                "[fh] vídeo: pausa en {:.1}s{}",
+                self.pos,
+                if self.archivo.is_none() {
+                    " (durante la descarga)"
+                } else {
+                    ""
+                }
+            );
+        }
     }
 
     pub fn reanudar(&mut self) {
         if self.playing {
             return;
+        }
+        if debug() {
+            eprintln!(
+                "[fh] vídeo: reanudar en {:.1}s (archivo: {})",
+                self.pos,
+                if self.archivo.is_some() {
+                    "sí"
+                } else {
+                    "aún no"
+                }
+            );
         }
         if self.dur > 0.0 && self.pos >= self.dur {
             self.pos = 0.0;
@@ -335,17 +375,11 @@ impl Drop for Reproductor {
 /// Descarga y mide el vídeo. El decodificador lo arranca la interfaz al
 /// recibir [`VMsg::Listo`] (así el reloj no se adelanta y no hay dos
 /// decodificadores compitiendo).
-fn preparar(
-    agent: &ureq::Agent,
-    url: &str,
-    tx: &SyncSender<VMsg>,
-    vivo: &AtomicBool,
-    ctx: &egui::Context,
-) {
-    if !mandar(tx, VMsg::Estado("descargando el vídeo…".into()), vivo, ctx) {
+fn preparar(agent: &ureq::Agent, url: &str, tx: &SyncSender<VMsg>, ctx: &egui::Context) {
+    if !mandar_preparacion(tx, VMsg::Estado("descargando el vídeo…".into()), ctx) {
         return;
     }
-    let archivo = match descargar(agent, url) {
+    let archivo = match descargar(agent, url, tx, ctx) {
         Ok(a) => a,
         Err(e) => {
             let _ = tx.send(VMsg::Error(format!("{e:#}")));
@@ -353,10 +387,11 @@ fn preparar(
             return;
         }
     };
-    if !vivo.load(Ordering::Relaxed) {
-        return;
-    }
-    if !mandar(tx, VMsg::Estado("midiendo el vídeo…".into()), vivo, ctx) {
+    // Ojo con el «vivo»: eso es del decodificador y pausar lo apaga.
+    // Antes se miraba aquí y pausar en mitad de la descarga tumbaba el
+    // hilo: el vídeo se quedaba cargando para siempre. El canal cerrado
+    // (visor fuera) sí corta, y lo comprueban los `mandar` de abajo.
+    if !mandar_preparacion(tx, VMsg::Estado("midiendo el vídeo…".into()), ctx) {
         return;
     }
     let (nw, nh, dur) = match medir(&archivo) {
@@ -369,12 +404,18 @@ fn preparar(
     };
     let (w, h) = ajustar(nw, nh);
     // Si no se puede mandar, el visor ya está cerrado: no hay nada que hacer.
-    let _ = mandar(tx, VMsg::Listo { w, h, dur, archivo }, vivo, ctx);
+    let _ = mandar_preparacion(tx, VMsg::Listo { w, h, dur, archivo }, ctx);
     // El decodificador lo arranca la interfaz al procesar Listo.
 }
 
-/// Trae el archivo a la caché local (o devuelve el que ya esté).
-fn descargar(agent: &ureq::Agent, url: &str) -> Result<PathBuf> {
+/// Trae el archivo a la caché local (o devuelve el que ya esté),
+/// mandando `VMsg::Progreso` para que el visor enseñe su barra.
+fn descargar(
+    agent: &ureq::Agent,
+    url: &str,
+    tx: &SyncSender<VMsg>,
+    ctx: &egui::Context,
+) -> Result<PathBuf> {
     // Un archivo local (una favorita ya guardada): no hay nada que bajar.
     if !url.starts_with("http") {
         let p = PathBuf::from(url);
@@ -392,14 +433,38 @@ fn descargar(agent: &ureq::Agent, url: &str) -> Result<PathBuf> {
     }
     let tmp = dir.join(format!("{key}.vid.descarga"));
     {
-        let mut reader = agent
+        let resp = agent
             .get(url)
             .set("User-Agent", crate::booru::UA)
             .call()
-            .with_context(|| format!("descarga de {url}"))?
-            .into_reader();
+            .with_context(|| format!("descarga de {url}"))?;
+        let total: u64 = resp
+            .header("Content-Length")
+            .and_then(|h| h.parse().ok())
+            .unwrap_or(0);
+        let mut reader = resp.into_reader();
         let mut file = std::fs::File::create(&tmp).context("no pude crear el archivo")?;
-        std::io::copy(&mut reader, &mut file).context("la descarga se cortó")?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut hechas = 0u64;
+        let mut ultimo = Instant::now();
+        loop {
+            let n = reader.read(&mut buf).context("la descarga se cortó")?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .context("no pude escribir el vídeo")?;
+            hechas += n as u64;
+            // Aviso para la barra como mucho cada 150 ms; si el visor
+            // ya no está (canal cerrado), aquí se corta la descarga.
+            if ultimo.elapsed() >= Duration::from_millis(150) {
+                ultimo = Instant::now();
+                if !mandar_preparacion(tx, VMsg::Progreso { hechas, total }, ctx) {
+                    let _ = std::fs::remove_file(&tmp);
+                    bail!("visor cerrado: descarga cancelada");
+                }
+            }
+        }
     }
     std::fs::rename(&tmp, &dest).context("no pude guardar el vídeo")?;
     Ok(dest)
@@ -572,6 +637,26 @@ fn mandar<T>(tx: &SyncSender<T>, mut msg: T, vivo: &AtomicBool, ctx: &egui::Cont
         if !vivo.load(Ordering::Relaxed) {
             return false;
         }
+        match tx.try_send(msg) {
+            Ok(()) => {
+                ctx.request_repaint();
+                return true;
+            }
+            Err(TrySendError::Full(m)) => {
+                msg = m;
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+/// Como [`mandar`], pero solo cancela si el canal se cierra (visor
+/// fuera). El `vivo` es cosa del decodificador — pausar lo apaga — y no
+/// debe interrumpir la preparación: pausar durante la descarga es
+/// legal y el archivo se acaba de todos modos.
+fn mandar_preparacion<T>(tx: &SyncSender<T>, mut msg: T, ctx: &egui::Context) -> bool {
+    loop {
         match tx.try_send(msg) {
             Ok(()) => {
                 ctx.request_repaint();
@@ -861,5 +946,43 @@ mod tests {
         );
         // Un píxel transparente queda negro, sin resto de color.
         assert_eq!(pix[1], egui::Color32::TRANSPARENT);
+    }
+
+    /// Regresión de M26: pausar **durante la descarga** del vídeo no debe
+    /// tumbar el hilo de preparación. `vivo` es cosa del decodificador
+    /// (pausar lo apaga): `mandar` lo respeta y corta, pero
+    /// `mandar_preparacion` solo se corta si el visor se cierra (canal
+    /// cerrado). Antes las dos usaban `vivo` y el vídeo se quedaba en
+    /// «descargando…» para siempre.
+    #[test]
+    fn pausa_durante_descarga_no_corta_la_preparacion() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<VMsg>(8);
+        let vivo = AtomicBool::new(false); // en pausa
+
+        // El decodificador sí se corta con `vivo=false`…
+        assert!(!mandar(&tx, VMsg::Estado("frame".into()), &vivo, &ctx));
+        assert!(rx.try_recv().is_err());
+
+        // …pero la preparación sigue: el archivo se acaba de todos modos.
+        assert!(mandar_preparacion(
+            &tx,
+            VMsg::Progreso {
+                hechas: 3,
+                total: 10
+            },
+            &ctx
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(VMsg::Progreso {
+                hechas: 3,
+                total: 10
+            })
+        ));
+
+        // Visor fuera (canal cerrado): ahí sí se corta la descarga.
+        drop(rx);
+        assert!(!mandar_preparacion(&tx, VMsg::Estado("x".into()), &ctx));
     }
 }

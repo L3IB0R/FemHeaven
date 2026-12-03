@@ -2556,6 +2556,30 @@ impl FemApp {
                 FontId::proportional(16.0),
                 Color32::GRAY,
             );
+            // Barra de progreso: sólo mientras se trae el archivo.
+            if let Some((hechas, total)) = self.video.as_ref().and_then(|v| v.bajando)
+                && total > 0
+            {
+                let frac = (hechas as f32 / total as f32).clamp(0.0, 1.0);
+                let w = (area.width() - 60.0).min(360.0);
+                let bar = Rect::from_center_size(
+                    area.center() + Vec2::new(0.0, 48.0),
+                    Vec2::new(w, 10.0),
+                );
+                ui.painter()
+                    .rect_filled(bar, 5.0, Color32::from_white_alpha(45));
+                if frac > 0.0 {
+                    let f = Rect::from_min_size(bar.min, Vec2::new(w * frac, bar.height()));
+                    ui.painter().rect_filled(f, 5.0, self.accent);
+                }
+                ui.painter().text(
+                    bar.center() + Vec2::new(0.0, 12.0),
+                    Align2::CENTER_TOP,
+                    format!("{}%", (frac * 100.0).round() as u32),
+                    FontId::proportional(13.0),
+                    Color32::LIGHT_GRAY,
+                );
+            }
         } else if self.full_loading {
             let sp =
                 Rect::from_center_size(area.center() + Vec2::new(0.0, -24.0), Vec2::splat(24.0));
@@ -2756,6 +2780,23 @@ impl FemApp {
             }
             if p.is_video && ui.input(|i| i.key_pressed(Key::Space)) {
                 toggle = true;
+            }
+            // Atajos de reproducción (estilo reproductor).
+            if p.is_video
+                && let Some(v) = &mut self.video
+            {
+                if ui.input(|i| i.key_pressed(Key::J)) {
+                    v.buscar((v.pos - 10.0).max(0.0));
+                }
+                if ui.input(|i| i.key_pressed(Key::L)) {
+                    v.buscar(v.pos + 10.0);
+                }
+                if ui.input(|i| i.key_pressed(Key::K)) {
+                    v.play_pause();
+                }
+                if ui.input(|i| i.key_pressed(Key::M)) {
+                    v.set_muted(!v.muted);
+                }
             }
             if ui.input(|i| i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus)) {
                 self.zoom = (self.zoom * 1.25).clamp(0.1, 16.0);

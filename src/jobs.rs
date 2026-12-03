@@ -226,9 +226,17 @@ fn agent() -> ureq::Agent {
 /// Pausa entre peticiones a E-Hentai (cortesía: sin API ni login).
 const PAUSA_EH: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Baja una página HTML (usa la caché por URL de `fetch_bytes`).
+/// ¿Es una página `/s/` de E-Hentai? Su HTML trae el `keystamp` del
+/// momento en que se pidió y caduca (después responde 403), así que
+/// NUNCA se cachea: se pide fresca cada vez.
+fn eh_pagina_fresca(url: &str) -> bool {
+    url.contains("://e-hentai.org/s/") || url.contains("://exhentai.org/s/")
+}
+
+/// Baja una página HTML (con caché por URL; las `/s/` de E-Hentai
+/// van siempre frescas porque su contenido caduca).
 fn fetch_text(a: &ureq::Agent, url: &str) -> Result<String> {
-    let b = fetch_bytes(a, url, true)?;
+    let b = fetch_bytes(a, url, !eh_pagina_fresca(url))?;
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
@@ -414,11 +422,19 @@ pub fn spawn_search_thread(
                     rating,
                     sort,
                 } => {
-                    // Cada tag en su balde; luego se mezclan en ronda.
+                    // Cada tag en su balde; luego se mezclan en ronda. Un
+                    // tumba transitorio de la red se reintenta una vez:
+                    // sin eso, el feed a veces volvía «vacío» por un
+                    // capricho del momento, no porque no hubiera nada.
                     let mut buckets: Vec<Vec<Post>> = Vec::new();
                     let mut first_err: Option<String> = None;
                     for t in &tags {
-                        match booru::fetch(&agent, source, t, page, rating, sort) {
+                        let mut res = booru::fetch(&agent, source, t, page, rating, sort);
+                        if res.is_err() {
+                            std::thread::sleep(std::time::Duration::from_millis(600));
+                            res = booru::fetch(&agent, source, t, page, rating, sort);
+                        }
+                        match res {
                             Ok(p) => buckets.push(p),
                             Err(e) => {
                                 if first_err.is_none() {
@@ -436,6 +452,16 @@ pub fn spawn_search_thread(
                         continue;
                     }
                     let posts = booru::mezcla_redonda(buckets);
+                    if posts.is_empty()
+                        && let Some(e) = first_err
+                    {
+                        // Respondió algo, pero todo vino vacío y además
+                        // hubo un fallo: mejor decir la verdad que
+                        // enseñar «0 resultados» como si no hubiera nada.
+                        let _ = tx.send(Msg::Fail { gen_id, msg: e });
+                        ctx.request_repaint();
+                        continue;
+                    }
                     let thumbs: Vec<(Source, u64, String)> = posts
                         .iter()
                         .filter(|p| !p.thumb.is_empty())

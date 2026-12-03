@@ -153,7 +153,8 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - `+` `-` — zoom · `0` / `r` — reset
 - `F` — favorita · `S` — guardar la imagen
 - `D` — descargar la galería completa (E-Hentai; otra vez para cortar)
-- `Espacio` — pausa / reproducir el vídeo · clic en la barra — saltar
+- `Espacio` o `K` — pausa / reproducir · `M` — silencio
+- `J` / `L` — saltar 10 s atrás / adelante · clic en la barra — saltar
 - `⋯` — abrir el vídeo fuera (reproductor del sistema / mpv / ffplay)
 - `Esc` — volver
 
@@ -187,3 +188,7 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       adelantado (→ y ← al instante) y el bloque `?p` se pide solo
 - [x] M25 — descarga completa de la galería (botón `⤓` / tecla `D`) con
       progreso, reanudación por disco y bloques pedidos solos
+- [x] M26 — vídeos más sólidos: feed con reintento (ya no sale «0
+      resultados» por un tumba de red), barra de progreso al traer el
+      archivo, pausar durante la descarga ya no lo tumba y atajos
+      `J` `K` `L` `M`
