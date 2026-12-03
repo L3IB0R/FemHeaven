@@ -192,3 +192,4 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       resultados» por un tumba de red), barra de progreso al traer el
       archivo, pausar durante la descarga ya no lo tumba y atajos
       `J` `K` `L` `M`
+- [x] M27 — v0.6: versión 0.6.0 y UA `FemHeaven/0.6`
