@@ -73,6 +73,8 @@ pub struct Reproductor {
     /// Descarga del archivo en marcha: (bytes leídos, total). `None`
     /// cuando no toca bajar o ya acabó; la interfaz saca la barra.
     pub bajando: Option<(u64, u64)>,
+    /// Último % de descarga logueado, en decenas (para no inundar el log).
+    prog_log: i32,
 
     ctx: egui::Context,
     tx: SyncSender<VMsg>,
@@ -108,6 +110,7 @@ impl Reproductor {
             opaco: None,
             estado: "descargando el vídeo…".into(),
             bajando: None,
+            prog_log: -1,
             archivo: None,
             audio: None,
             t_tick: Instant::now(),
@@ -131,7 +134,18 @@ impl Reproductor {
             iter += 1;
             match msg {
                 VMsg::Estado(e) => self.estado = e,
-                VMsg::Progreso { hechas, total } => self.bajando = Some((hechas, total)),
+                VMsg::Progreso { hechas, total } => {
+                    self.bajando = Some((hechas, total));
+                    if let Some(pct) = (hechas * 100).checked_div(total) {
+                        let pct = pct as i32;
+                        if pct / 10 != self.prog_log / 10 {
+                            self.prog_log = pct;
+                            if debug() {
+                                eprintln!("[fh] vídeo: bajando {pct}%");
+                            }
+                        }
+                    }
+                }
                 VMsg::Listo { w, h, dur, archivo } => {
                     if debug() {
                         eprintln!("[fh] vídeo listo: {w}x{h}, {dur:.1}s");
@@ -309,6 +323,9 @@ impl Reproductor {
         if self.dur > 0.0 {
             s = s.min(self.dur);
         }
+        if debug() {
+            eprintln!("[fh] vídeo: salto a {s:.1}s (desde {:.1}s)", self.pos);
+        }
         self.pos = s;
         self.t_tick = Instant::now();
         self.matar_audio();
@@ -325,6 +342,12 @@ impl Reproductor {
 
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
+        if debug() {
+            eprintln!(
+                "[fh] vídeo: silencio {}",
+                if muted { "activado" } else { "desactivado" }
+            );
+        }
         if muted {
             self.matar_audio();
         } else if self.playing {
