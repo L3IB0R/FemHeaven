@@ -155,6 +155,8 @@ impl Rating {
             Rating::Todo => "todo",
         }
     }
+
+    pub const ALL: [Rating; 2] = [Rating::Seguro, Rating::Todo];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -170,6 +172,8 @@ impl Sort {
             Sort::Puntaje => "mejor valorado",
         }
     }
+
+    pub const ALL: [Sort; 2] = [Sort::Reciente, Sort::Puntaje];
 }
 
 #[derive(Clone, Debug)]

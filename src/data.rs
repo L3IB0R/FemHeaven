@@ -96,8 +96,7 @@ impl Resolucion {
 }
 
 pub fn base_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("FemHeavenData")
+    crate::paths::data_root()
 }
 
 pub fn descargas_dir() -> PathBuf {

@@ -16,6 +16,9 @@ use crate::booru::{Post, Rating, Sort, Source};
 use crate::data::{self, Favorita, Store};
 use crate::jobs::{self, Msg, SearchJob, ViewJob};
 
+#[cfg(target_os = "android")]
+mod movil;
+
 const DEFAULT_ACCENT: Color32 = Color32::from_rgb(255, 105, 180);
 const GAP: f32 = 8.0;
 const MAX_THUMBS: usize = 320;
@@ -384,6 +387,9 @@ pub struct FemApp {
 
     avatar: Option<Tex>,
     status: String,
+    /// Estado de la interfaz táctil (solo en Android).
+    #[cfg(target_os = "android")]
+    movil: movil::Movil,
 }
 
 fn now_secs() -> i64 {
@@ -515,6 +521,8 @@ impl FemApp {
             ayuda_fuente: false,
             avatar: None,
             status: String::from("FemHeaven lista"),
+            #[cfg(target_os = "android")]
+            movil: movil::Movil::default(),
         };
         // Preferencias guardadas mandan en el arranque.
         app.store.perfil.fuente = fuente;
@@ -1160,6 +1168,7 @@ impl FemApp {
     }
 
     fn paste_avatar(&mut self) {
+        #[cfg(not(target_os = "android"))]
         let res = (|| -> Result<std::path::PathBuf> {
             let mut cb = arboard::Clipboard::new().context("no puedo abrir el portapapeles")?;
             let img = cb
@@ -1174,6 +1183,10 @@ impl FemApp {
                 .with_context(|| format!("no pude escribir {}", dest.display()))?;
             Ok(dest)
         })();
+        #[cfg(target_os = "android")]
+        let res: Result<std::path::PathBuf> = Err(anyhow::anyhow!(
+            "pegar imágenes no está disponible en Android"
+        ));
         match res {
             Ok(dest) => {
                 self.store.set_avatar(&dest);
@@ -1696,19 +1709,30 @@ impl FemApp {
 
     /// Arranca la reproducción **dentro** de la app (sin ventanas externas).
     fn iniciar_video(&mut self, p: &Post) {
-        let url = p.save_url().to_string();
-        if url.is_empty() {
-            self.status = "este vídeo no tiene archivo".into();
+        // En Android no hay ffmpeg/mpv: el vídeo se abrirá con el
+        // reproductor del teléfono (hito M31), no dentro de la app.
+        #[cfg(target_os = "android")]
+        {
+            self.video = None;
+            self.status = format!("vídeo #{}: se abrirá con el reproductor del teléfono", p.id);
             return;
         }
-        // El vídeo se reproduce DENTRO de la aplicación (sin ventanas).
-        self.status = format!("preparando vídeo #{}…", p.id);
-        self.video = Some(crate::video::Reproductor::arrancar(
-            p.id,
-            self.agent.clone(),
-            url,
-            self.ctx.clone(),
-        ));
+        #[cfg(not(target_os = "android"))]
+        {
+            let url = p.save_url().to_string();
+            if url.is_empty() {
+                self.status = "este vídeo no tiene archivo".into();
+                return;
+            }
+            // El vídeo se reproduce DENTRO de la aplicación (sin ventanas).
+            self.status = format!("preparando vídeo #{}…", p.id);
+            self.video = Some(crate::video::Reproductor::arrancar(
+                p.id,
+                self.agent.clone(),
+                url,
+                self.ctx.clone(),
+            ));
+        }
     }
 
     /// Corta el vídeo interno (al cerrar el visor o cambiar de post).
@@ -3955,7 +3979,14 @@ fn paint_cell(
 }
 
 impl eframe::App for FemApp {
+    #[allow(unreachable_code)]
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // En Android manda la interfaz táctil; el escritorio sigue igual.
+        #[cfg(target_os = "android")]
+        {
+            self.ui_movil(ui);
+            return;
+        }
         self.enter_consumed = false;
         self.drain();
 

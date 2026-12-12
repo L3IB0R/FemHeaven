@@ -6,15 +6,12 @@
 //!   femheaven "mi tag"       → arranca con ese tag
 //!   femheaven --selftest     → prueba la red, el decodificador y el guardado
 //!   femheaven --help         → muestra este mismo resumen y no arranca
-
-mod app;
-mod booru;
-mod data;
-mod jobs;
-mod video;
+//!
+//! La lógica vive en la biblioteca `femheaven`; este binario es solo la
+//! puerta de entrada de escritorio (Android tiene la suya en `android_main`).
 
 use anyhow::Result;
-use eframe::egui;
+use femheaven::{data, jobs};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -42,16 +39,7 @@ fn main() -> Result<()> {
     // Un flag que no conocemos no debe acabar siendo un «tag».
     let cli_tag = args.get(1).filter(|a| !a.starts_with('-')).cloned();
 
-    let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 800.0])
-            .with_min_inner_size([700.0, 500.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "FemHeaven",
-        opts,
-        Box::new(move |cc| Ok(Box::new(app::FemApp::new(cc, cli_tag)) as Box<dyn eframe::App>)),
-    )?;
+    // eframe::Error no es Send/Sync con glow; lo paso a texto para anyhow.
+    femheaven::run(cli_tag).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }

@@ -3,14 +3,70 @@ name = "femheaven"
 version = "0.6.0"
 edition = "2024"
 
+# La app vive en una biblioteca compartida: sirve de cdylib para Android
+# (cargo-apk exige ese tipo) y de rlib para el binario de escritorio.
+[lib]
+name = "femheaven"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 anyhow = "1.0.104"
-arboard = "3.7.0"
 bytemuck = "1"
-eframe = "0.37.0"
 image = "0.25.10"
 libc = "0.2"
 regex = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 ureq = { version = "2", features = ["json"] }
+
+# eframe común. El backend de ventana y el renderer se eligen por plataforma.
+# (glow se usa en Android; en Linux conviven glow+wgpu y gana wgpu, como antes).
+eframe = { version = "0.37.0", default-features = false, features = [
+    "default_fonts",
+    "clipboard",
+    "links",
+    "glow",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = [
+    "wayland",
+    "x11",
+    "accesskit",
+    "wgpu",
+    "system_fonts",
+] }
+arboard = "3.7.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = [
+    "android-native-activity",
+] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+
+# --------------------------------------------------------------------------
+# Empaquetado Android (lo usa `cargo apk`).
+# --------------------------------------------------------------------------
+[package.metadata.android]
+package = "com.akaomi.femheaven"
+apk_name = "FemHeaven"
+# Solo arm64 para la primera versión (cubre prácticamente todos los móviles).
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 29
+target_sdk_version = 34
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[package.metadata.android.application]
+label = "FemHeaven"
+# Pantalla completa y sin barra de acciones.
+theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+debuggable = true
+
+[package.metadata.android.application.activity]
+config_changes = "orientation|keyboardHidden|screenSize"
+exported = true

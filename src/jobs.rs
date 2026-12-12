@@ -197,15 +197,7 @@ pub enum Msg {
 }
 
 pub fn cache_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".cache"))
-        })
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("femheaven")
+    crate::paths::cache_root()
 }
 
 pub fn fnv64(url: &str) -> u64 {
