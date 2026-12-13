@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::LazyLock;
 
-pub const UA: &str = "FemHeaven/0.6 (personal gallery)";
+pub const UA: &str = "FemHeaven/0.7 (personal gallery)";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub enum Source {

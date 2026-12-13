@@ -42,6 +42,14 @@ pub enum ViewJob {
         id: u64,
         url: String,
     },
+    /// Android: baja el vídeo, lo deja en la Galería y lo abre con el
+    /// reproductor del sistema. Se descarga antes porque varios CDN
+    /// (Danbooru) bloquean la petición del reproductor externo.
+    VideoFuera {
+        gen_id: u64,
+        url: String,
+        base: String,
+    },
     /// E-Hentai: pide un bloque de páginas de la galería (`?p=bloque`)
     /// y devuelve las URLs `/s/` de sus imágenes.
     EhGaleria {
@@ -299,10 +307,18 @@ pub fn write_into(dir: &Path, bytes: &[u8], base: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Guarda una descarga normal en `~/FemHeavenData/descargas/`.
+/// Guarda una descarga normal. En el móvil va a la **Galería del teléfono**
+/// (MediaStore); en el escritorio, a `~/FemHeavenData/descargas/`.
 pub fn write_picture(bytes: &[u8], base: &str) -> Result<String> {
-    let path = write_into(&data::descargas_dir(), bytes, base)?;
-    Ok(format!("guardada: {}", path.display()))
+    #[cfg(target_os = "android")]
+    {
+        crate::android::guardar_en_galeria(bytes, base)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let path = write_into(&data::descargas_dir(), bytes, base)?;
+        Ok(format!("guardada: {}", path.display()))
+    }
 }
 
 /// ¿Existe ya `descargas/<base>.*`? Permite reanudar la descarga de una
@@ -778,6 +794,19 @@ pub fn spawn_view_thread(
                     }
                     ctx.request_repaint();
                 }
+                #[cfg(target_os = "android")]
+                ViewJob::VideoFuera { url, base, .. } => {
+                    let msg = match fetch_bytes(&agent, &url, true)
+                        .and_then(|b| crate::android::guardar_y_abrir(&b, &base))
+                    {
+                        Ok(_) => "vídeo abierto en el reproductor".to_string(),
+                        Err(e) => format!("vídeo: {e:#}"),
+                    };
+                    let _ = tx.send(Msg::Export { msg });
+                    ctx.request_repaint();
+                }
+                #[cfg(not(target_os = "android"))]
+                ViewJob::VideoFuera { .. } => {}
                 ViewJob::Save { gen_id, url, base } => {
                     let res = fetch_bytes(&agent, &url, true)
                         .and_then(|b| write_picture(&b, &base))

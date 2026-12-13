@@ -12,6 +12,10 @@ pub mod jobs;
 pub mod paths;
 pub mod video;
 
+/// Puente con Android (Galería y apps del sistema). Solo compila allí.
+#[cfg(target_os = "android")]
+pub mod android;
+
 use eframe::egui;
 
 /// Opciones de ventana comunes. En Android el tamaño lo pone el sistema.

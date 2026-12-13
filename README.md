@@ -74,6 +74,37 @@ En el visor de un vídeo:
 - Al cerrar la app o cambiar de imagen, ffmpeg y el reproductor de audio
   mueren con ella: nunca queda nada sonando en segundo plano.
 
+## Android (APK táctil)
+
+La misma app, con la interfaz **rediseñada para el dedo** (la de escritorio
+sigue intacta):
+
+- **Barra inferior** con cinco secciones: 🏠 Feed · 🔍 Buscar · ⭐ Favoritas ·
+  📚 Colecciones · ⚙ Perfil.
+- **Cuadrícula** a dos columnas (tres en pantallas grandes) y **visor
+  inmersivo** a pantalla completa: pellizco para acercar, doble toque para
+  ampliar, arrastre lateral para cambiar de página y toque central para
+  ocultar las barras.
+- **Toque largo** en una tarjeta abre su hoja: abrir · favorita · guardar.
+- **Guardar** deja la imagen en la **Galería del teléfono**
+  (`Pictures/FemHeaven`); los vídeos van a `Movies/FemHeaven` y se abren
+  con el **reproductor del sistema** (se descargan primero, porque varios
+  CDN rechazan la petición del reproductor externo).
+- Paquete `com.akaomi.femheaven`, `minSdk 29`, solo permiso `INTERNET`,
+  pantalla completa y arm64.
+
+```bash
+export JAVA_HOME=~/Android/jdk-21.0.13.1+2
+export ANDROID_HOME=~/Android/sdk
+export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973
+export PATH=$JAVA_HOME/bin:$PATH
+cargo apk build --lib --release --target aarch64-linux-android
+adb install -r target/release/apk/FemHeaven.apk
+```
+
+Los datos viven en el almacenamiento interno de la app
+(`/data/user/0/com.akaomi.femheaven/files/FemHeavenData`).
+
 ## Tus datos: `~/FemHeavenData/`
 
 ```
@@ -193,3 +224,11 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       archivo, pausar durante la descarga ya no lo tumba y atajos
       `J` `K` `L` `M`
 - [x] M27 — v0.6: versión 0.6.0 y UA `FemHeaven/0.6`
+- [x] M28 — Android: base `cdylib` + `cargo apk` y UI táctil nueva
+      (cinco secciones, visor inmersivo, gestos)
+- [x] M29 — guardar en la **Galería** del teléfono vía MediaStore
+- [x] M30 — vídeos: se descargan, quedan en `Movies/FemHeaven` y se abren
+      con el reproductor del sistema (`Intent.ACTION_VIEW`)
+- [x] M31 — pulido táctil: toque largo con hoja de opciones, swipe de
+      página acumulado, botón «abrir vídeo» y tarjetas con id estable
+- [x] M32 — v0.7: versión 0.7.0, icono del lanzador y firma propia del APK

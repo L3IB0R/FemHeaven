@@ -185,6 +185,24 @@ fn pill(ui: &mut egui::Ui, titulo: &str, valor: String, accent: Color32) {
         });
 }
 
+/// Versión compacta de [`pill`] para la pantalla del teléfono: tres
+/// tarjetas de estadísticas caben en una fila sin cortarse.
+#[cfg(target_os = "android")]
+fn pill_movil(ui: &mut egui::Ui, titulo: &str, valor: String, accent: Color32) {
+    egui::Frame::new()
+        .fill(accent.gamma_multiply(0.16))
+        .corner_radius(999.0)
+        .stroke(Stroke::new(1.0, accent.gamma_multiply(0.55)))
+        .inner_margin(egui::Margin::symmetric(13, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new(titulo).size(13.5).weak());
+                ui.label(RichText::new(valor).size(17.5).strong().color(accent));
+            });
+        });
+}
+
 /// Columna centrada de ancho fijo: el contenido nunca pega a los bordes.
 fn column<R>(ui: &mut egui::Ui, max: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let w = max.min(ui.available_width());
@@ -1715,7 +1733,6 @@ impl FemApp {
         {
             self.video = None;
             self.status = format!("vídeo #{}: se abrirá con el reproductor del teléfono", p.id);
-            return;
         }
         #[cfg(not(target_os = "android"))]
         {

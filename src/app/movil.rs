@@ -14,22 +14,18 @@ use super::{Fase, FemApp, GAP, Tab, card_bg};
 use crate::booru::{Rating, Sort, Source};
 
 const NAV_H: f32 = 66.0;
+const HDR_H: f32 = 108.0;
 const TOQUE: f32 = 48.0;
 
 /// Secciones de la barra inferior.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Sec {
+    #[default]
     Feed,
     Buscar,
     Favoritas,
     Colecciones,
     Perfil,
-}
-
-impl Default for Sec {
-    fn default() -> Self {
-        Sec::Feed
-    }
 }
 
 impl Sec {
@@ -68,6 +64,19 @@ pub struct Movil {
     pub nuevo_tag: String,
     /// Posición del último toque para distinguir swipe de tap.
     pub swipe_origen: Option<Pos2>,
+    /// Desplazamiento acumulado del arrastre (para el swipe de página).
+    pub swipe_dx: f32,
+    /// Cuándo empezó la pulsación actual y dónde (toque largo manual).
+    pub presion: Option<std::time::Instant>,
+    pub presion_pos: Option<Pos2>,
+    /// El último toque largo ya abrió su hoja (para no abrirla dos veces
+    /// ni abrir el visor al soltar).
+    pub pulso_hecho: bool,
+    /// Tarjeta cuya hoja de opciones está abierta (toque largo).
+    pub hoja: Option<usize>,
+    /// Último aviso mostrado y cuándo apareció (para que se desvanezca).
+    pub status_visto: String,
+    pub status_t0: Option<std::time::Instant>,
 }
 
 impl Default for Movil {
@@ -80,6 +89,13 @@ impl Default for Movil {
             nueva_colec: String::new(),
             nuevo_tag: String::new(),
             swipe_origen: None,
+            swipe_dx: 0.0,
+            presion: None,
+            presion_pos: None,
+            pulso_hecho: false,
+            hoja: None,
+            status_visto: String::new(),
+            status_t0: None,
         }
     }
 }
@@ -119,6 +135,21 @@ impl FemApp {
         if self.busy || self.full_loading {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
+        // Mientras hay un dedo apoyado se repinta a menudo: egui solo
+        // detecta el «toque largo» si sigue recibiendo fotogramas durante
+        // la pulsación (si no, Android se queda quieto y no hay hoja).
+        // Toque largo: se mide aquí porque egui necesita fotogramas
+        // durante la pulsación (y en Android solo hay si los pedimos).
+        if ui.input(|i| i.pointer.any_down()) {
+            if self.movil.presion.is_none() {
+                self.movil.presion = Some(std::time::Instant::now());
+                self.movil.presion_pos = ui.input(|i| i.pointer.interact_pos());
+                self.movil.pulso_hecho = false;
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(70));
+        } else {
+            self.movil.presion = None;
+        }
 
         // Arranque: el splash se mantiene; la bienvenida de escritorio se
         // salta (en el móvil los ajustes están a un toque en Perfil).
@@ -147,25 +178,49 @@ impl FemApp {
             return;
         }
 
-        // Barra de navegación inferior.
-        egui::Panel::bottom("fh_nav")
-            .exact_size(NAV_H)
-            .resizable(false)
-            .show(ui, |ui| self.movil_nav(ui));
+        // Reparto manual del espacio: cabecera arriba, barra de secciones
+        // abajo y contenido en medio. (Los paneles anidados de egui no
+        // restaban altura dentro del `Ui` de eframe.)
+        let full = ui.max_rect();
+        let hdr_h = if matches!(self.movil.sec, Sec::Feed | Sec::Buscar) {
+            HDR_H
+        } else {
+            0.0
+        };
+        let cab = Rect::from_min_max(full.left_top(), Pos2::new(full.right(), full.top() + hdr_h));
+        let nav = Rect::from_min_max(
+            Pos2::new(full.left(), full.bottom() - NAV_H),
+            full.right_bottom(),
+        );
+        let contenido = Rect::from_min_max(
+            Pos2::new(full.left() + 10.0, cab.bottom() + 6.0),
+            Pos2::new(full.right() - 10.0, nav.top() - 4.0),
+        );
 
-        // Cabecera de búsqueda (Feed y Buscar).
-        if matches!(self.movil.sec, Sec::Feed | Sec::Buscar) {
-            egui::Panel::top("fh_buscar")
-                .resizable(false)
-                .show(ui, |ui| self.movil_cabecera_busqueda(ui));
+        ui.painter()
+            .rect_filled(full, 0.0, Color32::from_rgb(13, 12, 17));
+        ui.painter()
+            .rect_filled(cab, 0.0, Color32::from_rgb(24, 23, 32));
+        ui.painter()
+            .rect_filled(nav, 0.0, Color32::from_rgb(18, 17, 24));
+
+        if hdr_h > 0.0 {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cab), |ui| {
+                self.movil_cabecera_busqueda(ui);
+            });
         }
-
-        egui::CentralPanel::default().show(ui, |ui| match self.movil.sec {
-            Sec::Feed => self.movil_grid(ui, Modo::Feed),
-            Sec::Buscar => self.movil_buscar(ui),
-            Sec::Favoritas => self.movil_favoritas(ui),
-            Sec::Colecciones => self.movil_colecciones(ui),
-            Sec::Perfil => self.movil_perfil(ui),
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(contenido),
+            |ui| match self.movil.sec {
+                Sec::Feed => self.movil_grid(ui, Modo::Feed),
+                Sec::Buscar => self.movil_buscar(ui),
+                Sec::Favoritas => self.movil_favoritas(ui),
+                Sec::Colecciones => self.movil_colecciones(ui),
+                Sec::Perfil => self.movil_perfil(ui),
+            },
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
+            self.movil_nav(ui);
         });
 
         // Aviso flotante del estado (arriba, sin estorbar).
@@ -183,7 +238,9 @@ impl FemApp {
             .inner_margin(egui::Margin::symmetric(4, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
                     let w = ui.available_width() / 5.0;
+                    let alto = NAV_H - 10.0;
                     let actual = self.movil.sec;
                     for sec in [
                         Sec::Feed,
@@ -192,30 +249,36 @@ impl FemApp {
                         Sec::Colecciones,
                         Sec::Perfil,
                     ] {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(w, alto), Sense::click());
                         let activo = sec == actual;
                         let color = if activo {
                             accent
                         } else {
                             Color32::from_rgb(150, 148, 165)
                         };
-                        let texto = format!("{}\n{}", sec.icono(), sec.label());
-                        let b = ui.add_sized(
-                            Vec2::new(w - 2.0, NAV_H - 12.0),
-                            egui::Button::new(
-                                RichText::new(texto)
-                                    .size(11.0)
-                                    .color(color)
-                                    .line_height(Some(17.0)),
-                            )
-                            .fill(if activo {
-                                accent.gamma_multiply(0.14)
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(12.0),
+                        if activo {
+                            ui.painter().rect_filled(
+                                rect.shrink(3.0),
+                                12.0,
+                                accent.gamma_multiply(0.16),
+                            );
+                        }
+                        ui.painter().text(
+                            rect.center() - Vec2::new(0.0, 10.0),
+                            Align2::CENTER_CENTER,
+                            sec.icono(),
+                            FontId::proportional(19.0),
+                            color,
                         );
-                        if b.clicked() && !activo {
+                        ui.painter().text(
+                            rect.center() + Vec2::new(0.0, 13.0),
+                            Align2::CENTER_CENTER,
+                            sec.label(),
+                            FontId::proportional(10.0),
+                            color,
+                        );
+                        if resp.clicked() && !activo {
                             self.movil_ir(sec);
                         }
                     }
@@ -224,6 +287,7 @@ impl FemApp {
     }
 
     fn movil_ir(&mut self, sec: Sec) {
+        self.movil.hoja = None;
         self.movil.sec = sec;
         match sec {
             Sec::Feed => {
@@ -284,15 +348,18 @@ impl FemApp {
                             .corner_radius(12.0),
                     );
                     if (go.clicked() || enter) && !self.tags.trim().is_empty() {
-                        if self.movil.sec == Sec::Feed {
-                            self.start_feed();
-                        } else {
-                            self.user_search(0);
+                        // Buscar siempre busca el texto escrito: se pasa a la
+                        // sección Buscar para que se vean los resultados.
+                        self.movil.sec = Sec::Buscar;
+                        if self.tab != Tab::Galeria {
+                            self.set_tab(Tab::Galeria);
                         }
+                        self.user_search(0);
                     }
                 });
                 // Chips de fuente deslizables.
                 egui::ScrollArea::horizontal()
+                    .id_salt("chips_fuente")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -340,10 +407,9 @@ impl FemApp {
         }
 
         let mut abrir: Option<usize> = None;
-        let mut guardar: Option<usize> = None;
-        let mut favorita: Option<usize> = None;
 
         egui::ScrollArea::vertical()
+            .id_salt("grid")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
@@ -357,9 +423,16 @@ impl FemApp {
                         let start = row * cols;
                         let end = (start + cols).min(count);
                         for idx in start..end {
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(cell, cell), Sense::click());
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(cell, cell), Sense::hover());
                             let p = &self.active_list()[idx];
+                            // Id estable por tarjeta: si dependiera del orden,
+                            // egui avisaba de «rect cambió de id» al refrescar.
+                            let resp = ui.interact(
+                                rect,
+                                egui::Id::unique(("fh_celda", p.fuente.label(), p.id)),
+                                Sense::click(),
+                            );
                             let is_fav = self.store.find_favorita(p.fuente, p.id).is_some();
                             super::paint_cell(
                                 ui,
@@ -371,11 +444,22 @@ impl FemApp {
                                 is_fav,
                                 accent,
                             );
-                            if resp.clicked() {
-                                abrir.get_or_insert(idx);
+                            // Toque largo (650 ms sin mover el dedo):
+                            // abre la hoja de opciones de esa tarjeta.
+                            let pos = ui.input(|i| i.pointer.interact_pos());
+                            if let (Some(t0), Some(origen), Some(pos)) =
+                                (self.movil.presion, self.movil.presion_pos, pos)
+                                && !self.movil.pulso_hecho
+                                && t0.elapsed() >= Duration::from_millis(650)
+                                && (pos - origen).length() < 22.0
+                                && ui.input(|i| i.pointer.any_down())
+                                && rect.contains(pos)
+                            {
+                                self.movil.pulso_hecho = true;
+                                self.movil.hoja = Some(idx);
                             }
-                            if resp.long_touched() {
-                                guardar.get_or_insert(idx);
+                            if resp.clicked() && !self.movil.pulso_hecho {
+                                abrir.get_or_insert(idx);
                             }
                         }
                     });
@@ -407,11 +491,9 @@ impl FemApp {
         if let Some(i) = abrir {
             self.movil_abrir(i);
         }
-        if let Some(i) = guardar {
-            self.movil_hoja(i, &mut favorita);
-        }
-        if let Some(i) = favorita {
-            self.toggle_fav(i);
+        // La hoja se repinta cada fotograma mientras esté abierta.
+        if let Some(i) = self.movil.hoja {
+            self.movil_hoja(i);
         }
     }
 
@@ -447,6 +529,7 @@ impl FemApp {
         let Some(p) = self.active_list().get(idx).cloned() else {
             return;
         };
+        self.movil.hoja = None;
         self.movil.barras = true;
         if p.is_video {
             self.detener_video();
@@ -472,6 +555,7 @@ impl FemApp {
             ui.label(RichText::new("recientes").size(13.0).weak());
             let historial = self.store.historial.clone();
             egui::ScrollArea::horizontal()
+                .id_salt("historial")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -535,7 +619,7 @@ impl FemApp {
             ui.label(RichText::new("tus favoritas").size(20.0).strong());
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add_sized(Vec2::new(110.0, 40.0), super::btn("↻ refrescar"))
+                    .add_sized(Vec2::new(110.0, 40.0), super::btn("refrescar"))
                     .clicked()
                 {
                     self.rebuild_fav_posts();
@@ -600,7 +684,7 @@ impl FemApp {
                         if ui
                             .add_sized(
                                 Vec2::new(44.0, TOQUE),
-                                egui::Button::new(RichText::new("🗑").size(18.0)),
+                                egui::Button::new(RichText::new("×").size(18.0)),
                             )
                             .clicked()
                         {
@@ -652,6 +736,7 @@ impl FemApp {
     fn movil_perfil(&mut self, ui: &mut egui::Ui) {
         let accent = self.accent;
         egui::ScrollArea::vertical()
+            .id_salt("perfil")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(8.0);
@@ -684,6 +769,7 @@ impl FemApp {
                 ui.add_space(10.0);
                 ui.label(RichText::new("fuente por defecto").size(13.0).weak());
                 egui::ScrollArea::horizontal()
+                    .id_salt("perfil_fuente")
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -695,6 +781,7 @@ impl FemApp {
                                     self.store.save_perfil();
                                 }
                             }
+                            ui.add_space(10.0);
                         });
                     });
 
@@ -712,12 +799,12 @@ impl FemApp {
                 let mut quitar_a: Option<usize> = None;
                 ui.horizontal_wrapped(|ui| {
                     for (i, t) in gustos.iter().enumerate() {
-                        if chip(ui, &format!("{t}  ✕"), true, accent).clicked() {
+                        if chip(ui, &format!("{t}  ×"), true, accent).clicked() {
                             quitar_g = Some(i);
                         }
                     }
                     for (i, t) in artistas.iter().enumerate() {
-                        if chip(ui, &format!("♪ {t}  ✕"), false, accent).clicked() {
+                        if chip(ui, &format!("artista: {t}  ×"), false, accent).clicked() {
                             quitar_a = Some(i);
                         }
                     }
@@ -738,7 +825,7 @@ impl FemApp {
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if ui
-                        .add_sized(Vec2::new(84.0, 44.0), super::btn("＋ añadir"))
+                        .add_sized(Vec2::new(84.0, 44.0), super::btn("+ añadir"))
                         .clicked()
                         || enter
                     {
@@ -754,19 +841,19 @@ impl FemApp {
                 ui.add_space(14.0);
                 ui.label(RichText::new("estadísticas").size(15.0).strong());
                 ui.horizontal_wrapped(|ui| {
-                    super::pill(
+                    super::pill_movil(
                         ui,
                         "vistas",
                         self.store.perfil.stats.vistas.to_string(),
                         accent,
                     );
-                    super::pill(
+                    super::pill_movil(
                         ui,
                         "búsquedas",
                         self.store.perfil.stats.busquedas.to_string(),
                         accent,
                     );
-                    super::pill(
+                    super::pill_movil(
                         ui,
                         "guardadas",
                         self.store.perfil.stats.guardadas.to_string(),
@@ -804,7 +891,7 @@ impl FemApp {
             self.detener_video();
         }
 
-        let area = ui.available_rect_before_wrap();
+        let area = ui.ctx().content_rect();
         ui.painter()
             .rect_filled(area, 0.0, Color32::from_rgb(4, 4, 7));
         let resp = ui.allocate_rect(area, Sense::click_and_drag());
@@ -823,16 +910,21 @@ impl FemApp {
         if resp.dragged() {
             if self.movil.swipe_origen.is_none() {
                 self.movil.swipe_origen = resp.interact_pointer_pos();
+                self.movil.swipe_dx = 0.0;
             }
             if self.zoom > 1.0 {
                 self.pan += resp.drag_delta();
+            } else {
+                // Se acumula: `drag_delta` solo trae el último fotograma.
+                self.movil.swipe_dx += resp.drag_delta().x;
             }
         }
         if resp.drag_stopped() {
-            let dx = resp.drag_delta().x;
+            let dx = self.movil.swipe_dx;
             let zoom = self.zoom;
             self.movil.swipe_origen = None;
-            if zoom <= 1.02 && dx.abs() > 64.0 {
+            self.movil.swipe_dx = 0.0;
+            if zoom <= 1.02 && dx.abs() > 56.0 {
                 self.zoom = 1.0;
                 self.pan = Vec2::ZERO;
                 self.step(if dx < 0.0 { 1 } else { -1 });
@@ -913,19 +1005,42 @@ impl FemApp {
                 }
             }
             if p.is_video {
-                ui.painter().text(
-                    area.center() + Vec2::new(0.0, 90.0),
-                    Align2::CENTER_CENTER,
-                    "▶ el vídeo se abre con el reproductor del teléfono",
-                    FontId::proportional(15.0),
-                    Color32::from_rgb(190, 188, 205),
+                let url = p.save_url().to_string();
+                let r = Rect::from_center_size(
+                    area.center() + Vec2::new(0.0, 96.0),
+                    Vec2::new(240.0, 52.0),
                 );
+                let b = ui.put(
+                    r,
+                    egui::Button::new(
+                        RichText::new("▶  abrir vídeo")
+                            .size(17.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(accent.gamma_multiply(0.35))
+                    .stroke(Stroke::new(1.0, accent))
+                    .corner_radius(14.0),
+                );
+                if b.clicked() {
+                    if url.is_empty() {
+                        self.status = "este vídeo no tiene archivo".into();
+                    } else {
+                        // Se descarga en segundo plano y se abre desde la
+                        // Galería: varios CDN rechazan al reproductor.
+                        let _ = self.tx_view.send(crate::jobs::ViewJob::VideoFuera {
+                            gen_id: self.gen_id,
+                            url,
+                            base: self.file_base(&p),
+                        });
+                        self.status = "bajando el vídeo…".into();
+                    }
+                }
             }
         }
 
         // ---- barras (modo cine) ----
         if self.movil.barras {
-            self.movil_barras_visor(ui, &p, idx, n, accent);
+            self.movil_barras_visor(ui, area, &p, idx, n, accent);
         }
 
         // Salir por atrás (gesto del sistema) o Esc.
@@ -942,13 +1057,12 @@ impl FemApp {
     fn movil_barras_visor(
         &mut self,
         ui: &mut egui::Ui,
+        area: Rect,
         p: &crate::booru::Post,
         idx: usize,
         n: usize,
         accent: Color32,
     ) {
-        let area = ui.available_rect_before_wrap();
-
         // ---- barra superior ----
         let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), 54.0));
         ui.painter()
@@ -960,7 +1074,7 @@ impl FemApp {
         );
         let b = ui.put(
             cerrar,
-            egui::Button::new(RichText::new("✕").size(20.0))
+            egui::Button::new(RichText::new("×").size(20.0))
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::NONE),
         );
@@ -1033,7 +1147,7 @@ impl FemApp {
         if boton(ui, rect_de(2), "💾", Color32::from_rgb(220, 220, 230)) {
             self.save_post(idx);
         }
-        if boton(ui, rect_de(3), "⤓", Color32::from_rgb(220, 220, 230)) {
+        if boton(ui, rect_de(3), "⬇", Color32::from_rgb(220, 220, 230)) {
             accion = Some(Accion::Bajar);
         }
         if boton(ui, rect_de(4), "›", accent) {
@@ -1061,8 +1175,9 @@ impl FemApp {
     // Hoja inferior (toque largo)
     // ------------------------------------------------------------------
 
-    fn movil_hoja(&mut self, idx: usize, favorita: &mut Option<usize>) {
+    fn movil_hoja(&mut self, idx: usize) {
         let Some(p) = self.active_list().get(idx).cloned() else {
+            self.movil.hoja = None;
             return;
         };
         let accent = self.accent;
@@ -1070,6 +1185,8 @@ impl FemApp {
         let mut abrir = false;
         let mut guardar = false;
         let mut fav = false;
+        let mut cerrar = false;
+        let es_fav = self.store.find_favorita(p.fuente, p.id).is_some();
         egui::Window::new("opciones")
             .id(Id::unique("fh_hoja"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -NAV_H - 8.0))
@@ -1092,7 +1209,6 @@ impl FemApp {
                 {
                     abrir = true;
                 }
-                let es_fav = self.store.find_favorita(p.fuente, p.id).is_some();
                 if ui
                     .add_sized(
                         Vec2::new(ui.available_width(), TOQUE),
@@ -1115,16 +1231,28 @@ impl FemApp {
                 {
                     guardar = true;
                 }
+                if ui
+                    .add_sized(Vec2::new(ui.available_width(), TOQUE), super::btn("cerrar"))
+                    .clicked()
+                {
+                    cerrar = true;
+                }
                 let _ = accent;
             });
         if abrir {
+            self.movil.hoja = None;
             self.movil_abrir(idx);
         }
         if fav {
-            *favorita = Some(idx);
+            self.movil.hoja = None;
+            self.toggle_fav(idx);
         }
         if guardar {
+            self.movil.hoja = None;
             self.save_post(idx);
+        }
+        if cerrar {
+            self.movil.hoja = None;
         }
     }
 
@@ -1133,12 +1261,34 @@ impl FemApp {
     // ------------------------------------------------------------------
 
     fn movil_status(&mut self, ui: &mut egui::Ui) {
+        let ahora = std::time::Instant::now();
+        if self.status != self.movil.status_visto {
+            self.movil.status_visto = self.status.clone();
+            self.movil.status_t0 = Some(ahora);
+        }
         if self.status.is_empty() {
             return;
         }
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let edad = self
+            .movil
+            .status_t0
+            .map(|t| ahora.saturating_duration_since(t))
+            .unwrap_or_default();
+        if edad > Duration::from_secs(4) {
+            self.status.clear();
+            self.movil.status_visto.clear();
+            self.movil.status_t0 = None;
+            return;
+        }
+        let ancla = if self.view_idx.is_some() {
+            (Align2::CENTER_TOP, Vec2::new(0.0, 64.0))
+        } else {
+            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -(NAV_H + 10.0)))
+        };
         egui::Area::new(Id::unique("fh_status_m"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
+            .anchor(ancla.0, ancla.1)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
                     .fill(Color32::from_black_alpha(190))

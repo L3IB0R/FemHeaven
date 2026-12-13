@@ -1,6 +1,6 @@
 [package]
 name = "femheaven"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 
 # La app vive en una biblioteca compartida: sirve de cdylib para Android
@@ -19,6 +19,12 @@ regex = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 ureq = { version = "2", features = ["json"] }
+
+# Emoji incluidos en el binario: en Android no hay fuentes del sistema,
+# y sin esto los iconos (🏠 ⭐ ⚙…) salían como cuadros.
+egui = { version = "0.37.0", default-features = false, features = [
+    "monochrome_emoji_fonts",
+] }
 
 # eframe común. El backend de ventana y el renderer se eligen por plataforma.
 # (glow se usa en Android; en Linux conviven glow+wgpu y gana wgpu, como antes).
@@ -44,6 +50,10 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "android-native-activity",
 ] }
 android-activity = { version = "0.6", features = ["native-activity"] }
+# Puente JNI (MediaStore e Intent). jni 0.21 trae la API clásica; convive
+# con la 0.22 que usa android-activity.
+jni = "0.21"
+ndk-context = "0.1"
 
 # --------------------------------------------------------------------------
 # Empaquetado Android (lo usa `cargo apk`).
@@ -51,6 +61,9 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 [package.metadata.android]
 package = "com.akaomi.femheaven"
 apk_name = "FemHeaven"
+# Iconos del lanzador (mipmap-*/ic_launcher.png) generados desde
+# assets/femheaven.png.
+resources = "res"
 # Solo arm64 para la primera versión (cubre prácticamente todos los móviles).
 build_targets = ["aarch64-linux-android"]
 
@@ -63,6 +76,7 @@ name = "android.permission.INTERNET"
 
 [package.metadata.android.application]
 label = "FemHeaven"
+icon = "@mipmap/ic_launcher"
 # Pantalla completa y sin barra de acciones.
 theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
 debuggable = true
