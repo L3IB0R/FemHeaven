@@ -1,6 +1,6 @@
 [package]
 name = "femheaven"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 
 # La app vive en una biblioteca compartida: sirve de cdylib para Android

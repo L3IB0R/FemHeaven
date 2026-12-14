@@ -237,3 +237,10 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       amplia en las galerías (4 páginas, 3 en vuelo) y páginas que se
       cambian sin esperar a la anterior; el 💾 de una tarjeta guarda la
       última página leída (numerada `-pNNN`) en vez de la portada
+- [x] M34 — v0.8: precarga de 8 páginas y petición del bloque siguiente
+      con margen (sin parones al cruzar de bloque), modo **Tira** para
+      leer galerías en scroll vertical continuo, ajustes con aspecto de
+      app Android (cabecera con avatar, tarjetas, filas y hojas
+      modales), sin barra blanca en el carrusel de fuentes, sin avisos
+      técnicos de carga en el móvil y hoja del toque largo con × y
+      cierre al tocar fuera

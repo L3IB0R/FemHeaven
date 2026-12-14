@@ -95,6 +95,26 @@ impl Resolucion {
     }
 }
 
+/// Cómo se leen las galerías de E-Hentai en el visor: página a página
+/// (como hasta ahora) o tira vertical continua (estilo manga).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Lectura {
+    #[default]
+    Pagina,
+    Tira,
+}
+
+impl Lectura {
+    pub const ALL: [Lectura; 2] = [Lectura::Pagina, Lectura::Tira];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Lectura::Pagina => "Página",
+            Lectura::Tira => "Tira",
+        }
+    }
+}
+
 pub fn base_dir() -> PathBuf {
     crate::paths::data_root()
 }
@@ -173,6 +193,8 @@ pub struct Perfil {
     pub filtros_ocultos: bool,
     /// Idioma en E-Hentai (`language:*`); vacío = cualquiera.
     pub idioma: String,
+    /// Cómo se leen las galerías en el visor móvil (página o tira).
+    pub lectura: Lectura,
     /// Estadísticas de uso.
     pub stats: Stats,
 }
@@ -199,6 +221,7 @@ impl Default for Perfil {
             excluir: String::new(),
             filtros_ocultos: false,
             idioma: String::new(),
+            lectura: Lectura::Pagina,
             stats: Stats::default(),
         }
     }

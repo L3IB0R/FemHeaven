@@ -4,6 +4,7 @@
 //! Reutiliza toda la lógica de [`super::FemApp`] (búsqueda, favoritas,
 //! E-Hentai, guardado…); aquí solo cambia *cómo se pinta y se toca*.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -12,6 +13,7 @@ use eframe::egui::{
 
 use super::{Fase, FemApp, GAP, Tab, card_bg};
 use crate::booru::{Rating, Sort, Source};
+use crate::data::Lectura;
 
 const NAV_H: f32 = 66.0;
 const HDR_H: f32 = 108.0;
@@ -74,6 +76,8 @@ pub struct Movil {
     pub pulso_hecho: bool,
     /// Tarjeta cuya hoja de opciones está abierta (toque largo).
     pub hoja: Option<usize>,
+    /// Hoja modal de ajustes abierta (selector de una opción del perfil).
+    pub ajuste: Option<Ajuste>,
     /// Último aviso mostrado y cuándo apareció (para que se desvanezca).
     pub status_visto: String,
     pub status_t0: Option<std::time::Instant>,
@@ -94,8 +98,29 @@ impl Default for Movil {
             presion_pos: None,
             pulso_hecho: false,
             hoja: None,
+            ajuste: None,
             status_visto: String::new(),
             status_t0: None,
+        }
+    }
+}
+
+/// Selector modal de los ajustes del perfil (estilo hoja de Android).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ajuste {
+    Contenido,
+    Fuente,
+    Lectura,
+    Nombre,
+}
+
+impl Ajuste {
+    fn titulo(self) -> &'static str {
+        match self {
+            Ajuste::Contenido => "contenido",
+            Ajuste::Fuente => "fuente por defecto",
+            Ajuste::Lectura => "modo del visor",
+            Ajuste::Nombre => "tu nombre",
         }
     }
 }
@@ -122,6 +147,91 @@ fn chip(ui: &mut egui::Ui, texto: &str, activo: bool, accent: Color32) -> egui::
         .corner_radius(999.0)
         .min_size(Vec2::new(0.0, 34.0)),
     )
+}
+
+/// Tarjeta de ajustes con un título pequeño en acento y filas dentro.
+fn tarjeta_ajustes(
+    ui: &mut egui::Ui,
+    titulo: &str,
+    accent: Color32,
+    contenido: impl FnOnce(&mut egui::Ui),
+) {
+    ui.add_space(14.0);
+    ui.label(
+        RichText::new(titulo.to_uppercase())
+            .size(11.0)
+            .strong()
+            .color(accent.gamma_multiply(0.9)),
+    );
+    ui.add_space(5.0);
+    egui::Frame::new()
+        .fill(card_bg())
+        .corner_radius(16.0)
+        .inner_margin(egui::Margin::symmetric(12, 2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+            // Todas las tarjetas ocupan el ancho completo, aunque su
+            // contenido (p. ej. las píldoras de estadísticas) sea menor.
+            ui.set_min_width(ui.available_width());
+            contenido(ui);
+        });
+}
+
+/// Fila de ajustes estilo Android: etiqueta a la izquierda, valor en
+/// acento y «›» a la derecha, con una línea fina de separación.
+fn fila_ajuste(
+    ui: &mut egui::Ui,
+    etiqueta: &str,
+    valor: &str,
+    accent: Color32,
+    flecha: bool,
+    ultima: bool,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(
+            rect.shrink2(Vec2::new(0.0, 3.0)),
+            10.0,
+            Color32::from_white_alpha(8),
+        );
+    }
+    p.text(
+        Pos2::new(rect.left() + 4.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        etiqueta,
+        FontId::proportional(16.0),
+        Color32::from_rgb(236, 234, 244),
+    );
+    if !valor.is_empty() {
+        p.text(
+            Pos2::new(rect.right() - 22.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            valor,
+            FontId::proportional(14.0),
+            accent,
+        );
+    }
+    if flecha {
+        p.text(
+            Pos2::new(rect.right() - 4.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            "›",
+            FontId::proportional(19.0),
+            Color32::from_rgb(120, 118, 138),
+        );
+    }
+    if !ultima {
+        p.line_segment(
+            [
+                Pos2::new(rect.left() + 4.0, rect.bottom() - 0.5),
+                Pos2::new(rect.right() - 4.0, rect.bottom() - 0.5),
+            ],
+            Stroke::new(1.0, Color32::from_rgb(46, 44, 58)),
+        );
+    }
+    resp
 }
 
 impl FemApp {
@@ -361,6 +471,7 @@ impl FemApp {
                 egui::ScrollArea::horizontal()
                     .id_salt("chips_fuente")
                     .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for s in Source::EN_COMBO {
@@ -557,6 +668,7 @@ impl FemApp {
             egui::ScrollArea::horizontal()
                 .id_salt("historial")
                 .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for h in historial.iter().take(12) {
@@ -738,61 +850,192 @@ impl FemApp {
         egui::ScrollArea::vertical()
             .id_salt("perfil")
             .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
-                ui.add_space(8.0);
-                ui.label(RichText::new("perfil").size(22.0).strong());
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                self.cabecera_perfil(ui, accent);
 
-                // Nombre.
-                ui.label(RichText::new("nombre").size(13.0).weak());
-                let antes = self.store.perfil.nickname.clone();
-                ui.add_sized(
-                    Vec2::new(ui.available_width(), 44.0),
-                    egui::TextEdit::singleline(&mut self.store.perfil.nickname)
-                        .hint_text("¿cómo te llamas?"),
-                );
-                if self.store.perfil.nickname != antes {
-                    self.store.save_perfil();
-                }
-
-                ui.add_space(12.0);
-                ui.label(RichText::new("contenido").size(13.0).weak());
-                ui.horizontal_wrapped(|ui| {
-                    for r in Rating::ALL {
-                        if chip(ui, r.label(), self.store.perfil.contenido == r, accent).clicked() {
-                            self.store.perfil.contenido = r;
-                            self.store.save_perfil();
-                        }
+                tarjeta_ajustes(ui, "lectura", accent, |ui| {
+                    let r = fila_ajuste(
+                        ui,
+                        "👁  Modo del visor",
+                        self.store.perfil.lectura.label(),
+                        accent,
+                        true,
+                        true,
+                    );
+                    if r.clicked() {
+                        self.movil.ajuste = Some(Ajuste::Lectura);
                     }
                 });
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("fuente por defecto").size(13.0).weak());
-                egui::ScrollArea::horizontal()
-                    .id_salt("perfil_fuente")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for s in Source::EN_COMBO {
-                                if chip(ui, s.label(), self.store.perfil.fuente == s, accent)
-                                    .clicked()
-                                {
-                                    self.store.perfil.fuente = s;
-                                    self.store.save_perfil();
-                                }
-                            }
-                            ui.add_space(10.0);
-                        });
-                    });
+                tarjeta_ajustes(ui, "contenido", accent, |ui| {
+                    if fila_ajuste(
+                        ui,
+                        "🔞  Contenido",
+                        self.store.perfil.contenido.label(),
+                        accent,
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.movil.ajuste = Some(Ajuste::Contenido);
+                    }
+                    if fila_ajuste(
+                        ui,
+                        "🌐  Fuente por defecto",
+                        self.store.perfil.fuente.label(),
+                        accent,
+                        true,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.movil.ajuste = Some(Ajuste::Fuente);
+                    }
+                });
 
-                ui.add_space(12.0);
-                ui.label(RichText::new("tu feed").size(15.0).strong());
+                tarjeta_ajustes(ui, "cuenta", accent, |ui| {
+                    let nick = self.store.perfil.nickname.trim().to_string();
+                    if fila_ajuste(
+                        ui,
+                        "🌸  Nombre",
+                        if nick.is_empty() { "sin nombre" } else { &nick },
+                        accent,
+                        true,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.movil.ajuste = Some(Ajuste::Nombre);
+                    }
+                });
+
+                self.tarjeta_feed(ui, accent);
+
+                tarjeta_ajustes(ui, "estadísticas", accent, |ui| {
+                    ui.add_space(10.0);
+                    let st = self.store.perfil.stats.clone();
+                    let favs = self.store.favoritas.len();
+                    ui.horizontal(|ui| {
+                        super::pill_movil(ui, "vistas", st.vistas.to_string(), accent);
+                        super::pill_movil(ui, "búsquedas", st.busquedas.to_string(), accent);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        super::pill_movil(ui, "guardadas", st.guardadas.to_string(), accent);
+                        super::pill_movil(ui, "favoritas", favs.to_string(), accent);
+                    });
+                    ui.add_space(10.0);
+                });
+
+                tarjeta_ajustes(ui, "acerca de", accent, |ui| {
+                    fila_ajuste(
+                        ui,
+                        "FemHeaven",
+                        env!("CARGO_PKG_VERSION"),
+                        accent,
+                        false,
+                        true,
+                    );
+                });
+                ui.add_space(8.0);
                 ui.label(
-                    RichText::new("gustos y artistas que mezclan el Feed")
-                        .size(12.0)
+                    RichText::new(format!("datos: {}", self.store.dir.display()))
+                        .size(10.5)
                         .weak(),
                 );
-                ui.add_space(4.0);
+                ui.add_space(24.0);
+            });
+
+        // Hoja modal de un ajuste (se pinta sobre todo lo demás).
+        self.movil_ajuste(ui);
+    }
+
+    /// Cabecera del perfil, como la de una app Android: avatar, nombre y
+    /// un resumen de la actividad.
+    fn cabecera_perfil(&self, ui: &mut egui::Ui, accent: Color32) {
+        let favs = self.store.favoritas.len();
+        let vistas = self.store.perfil.stats.vistas;
+        egui::Frame::new()
+            .fill(card_bg())
+            .corner_radius(20.0)
+            .inner_margin(egui::Margin::symmetric(14, 14))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 20.0, Color32::from_rgb(40, 37, 54));
+                    ui.painter().rect_stroke(
+                        rect,
+                        20.0,
+                        Stroke::new(2.0, accent),
+                        egui::StrokeKind::Outside,
+                    );
+                    if let Some(t) = &self.avatar {
+                        let inner = rect.shrink(4.0);
+                        ui.painter().image(
+                            t.handle.id(),
+                            inner,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "🌸",
+                            FontId::proportional(30.0),
+                            Color32::from_rgb(150, 148, 170),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        let nick = self.store.perfil.nickname.trim().to_string();
+                        let nick = if nick.is_empty() {
+                            "Tu rincón".to_string()
+                        } else {
+                            nick
+                        };
+                        ui.label(RichText::new(nick).size(20.0).strong());
+                        ui.label(
+                            RichText::new("tu rincón de luz")
+                                .size(12.0)
+                                .color(Color32::from_rgb(160, 158, 178)),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("{favs} favoritas · {vistas} vistas"))
+                                .size(11.5)
+                                .color(accent),
+                        );
+                    });
+                });
+            });
+    }
+
+    /// Tarjeta de «Tu feed»: gustos y artistas con su alta rápida.
+    fn tarjeta_feed(&mut self, ui: &mut egui::Ui, accent: Color32) {
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new("TU FEED")
+                .size(11.0)
+                .strong()
+                .color(accent.gamma_multiply(0.9)),
+        );
+        ui.add_space(5.0);
+        egui::Frame::new()
+            .fill(card_bg())
+            .corner_radius(16.0)
+            .inner_margin(egui::Margin::symmetric(12, 12))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("gustos y artistas que mezclan el Feed")
+                        .size(11.5)
+                        .weak(),
+                );
+                ui.add_space(6.0);
                 let gustos = self.store.perfil.gustos.clone();
                 let artistas = self.store.perfil.artistas.clone();
                 let mut quitar_g: Option<usize> = None;
@@ -817,6 +1060,7 @@ impl FemApp {
                     self.store.perfil.artistas.remove(i);
                     self.feed_edited();
                 }
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let edit = ui.add_sized(
                         Vec2::new(ui.available_width() - 92.0, 44.0),
@@ -837,37 +1081,149 @@ impl FemApp {
                         }
                     }
                 });
+            });
+    }
 
-                ui.add_space(14.0);
-                ui.label(RichText::new("estadísticas").size(15.0).strong());
-                ui.horizontal_wrapped(|ui| {
-                    super::pill_movil(
-                        ui,
-                        "vistas",
-                        self.store.perfil.stats.vistas.to_string(),
-                        accent,
-                    );
-                    super::pill_movil(
-                        ui,
-                        "búsquedas",
-                        self.store.perfil.stats.busquedas.to_string(),
-                        accent,
-                    );
-                    super::pill_movil(
-                        ui,
-                        "guardadas",
-                        self.store.perfil.stats.guardadas.to_string(),
-                        accent,
-                    );
+    /// Hoja modal de un ajuste: fondo oscurecido (tocar fuera cierra),
+    /// título, opciones con ✓ y botón «listo».
+    fn movil_ajuste(&mut self, ui: &mut egui::Ui) {
+        let Some(ajuste) = self.movil.ajuste else {
+            return;
+        };
+        let accent = self.accent;
+        let ctx = self.ctx.clone();
+        let pantalla = ui.ctx().content_rect();
+        let mut cerrar = false;
+
+        // Fondo: consume el toque fuera de la hoja.
+        let fondo = egui::Area::new(egui::Id::unique("fh_ajuste_fondo"))
+            .order(egui::Order::Middle)
+            .fixed_pos(pantalla.left_top())
+            .constrain(false)
+            .show(&ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(pantalla.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+                resp.clicked()
+            });
+
+        let opciones: Vec<(String, bool)> = match ajuste {
+            Ajuste::Contenido => Rating::ALL
+                .iter()
+                .map(|r| (r.label().to_string(), self.store.perfil.contenido == *r))
+                .collect(),
+            Ajuste::Fuente => Source::EN_COMBO
+                .iter()
+                .map(|s| (s.label().to_string(), self.store.perfil.fuente == *s))
+                .collect(),
+            Ajuste::Lectura => Lectura::ALL
+                .iter()
+                .map(|l| (l.label().to_string(), self.store.perfil.lectura == *l))
+                .collect(),
+            Ajuste::Nombre => Vec::new(),
+        };
+
+        let mut elegido: Option<usize> = None;
+        let mut nombre_cambiado = false;
+        let win = egui::Window::new("ajuste")
+            .id(egui::Id::unique("fh_ajuste"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+            .order(egui::Order::Foreground)
+            .resizable(false)
+            .collapsible(false)
+            .title_bar(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(30, 29, 41))
+                    .corner_radius(20.0)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(&ctx, |ui| {
+                ui.set_width((pantalla.width() - 28.0).clamp(280.0, 460.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(ajuste.titulo()).size(17.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let x = ui.add(
+                            egui::Button::new(RichText::new("×").size(22.0))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        );
+                        if x.clicked() {
+                            cerrar = true;
+                        }
+                    });
                 });
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("datos: {}", self.store.dir.display()))
-                        .size(11.0)
-                        .weak(),
-                );
-                ui.add_space(20.0);
+                if ajuste == Ajuste::Nombre {
+                    let antes = self.store.perfil.nickname.clone();
+                    ui.add_sized(
+                        Vec2::new(ui.available_width(), 46.0),
+                        egui::TextEdit::singleline(&mut self.store.perfil.nickname)
+                            .hint_text("¿cómo te llamas?"),
+                    );
+                    if self.store.perfil.nickname != antes {
+                        nombre_cambiado = true;
+                    }
+                } else {
+                    for (i, (texto, activo)) in opciones.iter().enumerate() {
+                        let marca = if *activo { "✅  " } else { "     " };
+                        let b = ui.add_sized(
+                            Vec2::new(ui.available_width(), 50.0),
+                            egui::Button::new(
+                                RichText::new(format!("{marca}{texto}")).size(15.5).color(
+                                    if *activo {
+                                        accent
+                                    } else {
+                                        Color32::from_rgb(228, 226, 238)
+                                    },
+                                ),
+                            )
+                            .fill(if *activo {
+                                accent.gamma_multiply(0.14)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(10.0),
+                        );
+                        if b.clicked() {
+                            elegido = Some(i);
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                if ui
+                    .add_sized(Vec2::new(ui.available_width(), TOQUE), super::btn("listo"))
+                    .clicked()
+                {
+                    cerrar = true;
+                }
             });
+
+        // Tocar fuera de la hoja cierra; tocar dentro, no.
+        let caja = win.map(|w| w.response.rect);
+        let fuera = caja
+            .is_none_or(|r| ctx.input(|i| i.pointer.interact_pos().is_none_or(|p| !r.contains(p))));
+        if fondo.inner && fuera {
+            cerrar = true;
+        }
+
+        if nombre_cambiado {
+            self.store.save_perfil();
+        }
+        if let Some(i) = elegido {
+            match ajuste {
+                Ajuste::Contenido => self.store.perfil.contenido = Rating::ALL[i],
+                Ajuste::Fuente => self.store.perfil.fuente = Source::EN_COMBO[i],
+                Ajuste::Lectura => self.store.perfil.lectura = Lectura::ALL[i],
+                Ajuste::Nombre => {}
+            }
+            self.store.save_perfil();
+            cerrar = true;
+        }
+        if cerrar {
+            self.movil.ajuste = None;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -894,6 +1250,13 @@ impl FemApp {
         let area = ui.ctx().content_rect();
         ui.painter()
             .rect_filled(area, 0.0, Color32::from_rgb(4, 4, 7));
+
+        // Modo tira (manga): galería E-Hentai en scroll vertical continuo.
+        if self.tira_activa() && !p.is_video {
+            self.movil_tira(ui, area, &p, idx, accent);
+            return;
+        }
+
         let resp = ui.allocate_rect(area, Sense::click_and_drag());
 
         // ---- gestos ----
@@ -1054,6 +1417,242 @@ impl FemApp {
         }
     }
 
+    /// Visor «tira»: páginas de la galería una debajo de otra con scroll
+    /// vertical continuo; lo que se acerca por abajo se pide solo.
+    fn movil_tira(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        p: &crate::booru::Post,
+        idx: usize,
+        accent: Color32,
+    ) {
+        self.tira_entrar();
+
+        let top_h = 54.0;
+        let bar_h = 64.0;
+        let visible = Rect::from_min_max(
+            Pos2::new(area.left(), area.top() + top_h),
+            Pos2::new(area.right(), area.bottom() - bar_h),
+        );
+
+        if self.eh_urls.is_empty() {
+            if self.full_loading {
+                let sp = Rect::from_center_size(visible.center(), Vec2::splat(30.0));
+                ui.put(sp, egui::Spinner::new().size(30.0));
+            } else if let Some(t) = self.thumbs.get(&(p.fuente, p.id)) {
+                let (w, h) = (t.w as f32, t.h as f32);
+                if w > 0.0 && h > 0.0 {
+                    let fit = (visible.width() / w).min(visible.height() / h) * 0.85;
+                    let size = Vec2::new(w * fit, h * fit);
+                    let r = Rect::from_center_size(visible.center(), size);
+                    ui.painter().image(
+                        t.handle.id(),
+                        r,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::from_white_alpha(230),
+                    );
+                }
+            }
+            self.movil_barras_tira(ui, area, p, idx, accent);
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.close_viewer();
+            }
+            return;
+        }
+
+        let ancho = (visible.width() - 8.0).max(64.0);
+        let total = self.eh_urls.len();
+        // Las páginas de una galería suelen compartir proporción: la de
+        // la primera conocida sirve de estimación para las que aún no
+        // han llegado (así el scroll no salta al cargar).
+        let aspecto = self
+            .eh_cache
+            .values()
+            .next()
+            .map(|c| c.tex.h as f32 / c.tex.w.max(1) as f32)
+            .unwrap_or(1.42)
+            .clamp(0.35, 4.0);
+        let cache: HashMap<usize, (egui::TextureId, usize, usize)> = self
+            .eh_cache
+            .iter()
+            .map(|(&i, c)| (i, (c.tex.handle.id(), c.tex.w, c.tex.h)))
+            .collect();
+        let alturas: Vec<f32> = (0..total)
+            .map(|i| match cache.get(&i) {
+                Some((_, w, h)) => (ancho * *h as f32 / (*w).max(1) as f32).max(40.0),
+                None => (ancho * aspecto).max(40.0),
+            })
+            .collect();
+        let alto_total: f32 = alturas.iter().sum::<f32>() + 4.0 * total.saturating_sub(1) as f32;
+
+        let mut primero_visible = self.eh_idx;
+        egui::ScrollArea::vertical()
+            .id_salt(("tira", p.id))
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show_viewport(ui, |ui, viewport| {
+                ui.set_height(alto_total);
+                let base = ui.max_rect().top();
+                let mut y = base;
+                let mut primero: Option<usize> = None;
+                for (i, h) in alturas.iter().enumerate() {
+                    let local = y - base;
+                    if local + h >= viewport.min.y - 8.0 && local <= viewport.max.y + 8.0 {
+                        if primero.is_none() {
+                            primero = Some(i);
+                        }
+                        let rect = Rect::from_min_size(
+                            Pos2::new(ui.max_rect().left() + 4.0, y),
+                            Vec2::new(ancho, *h),
+                        );
+                        match cache.get(&i) {
+                            Some((id, _, _)) => {
+                                ui.painter().image(
+                                    *id,
+                                    rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            None => {
+                                ui.painter()
+                                    .rect_filled(rect, 6.0, Color32::from_rgb(17, 16, 23));
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "cargando…",
+                                    FontId::proportional(13.0),
+                                    Color32::from_rgb(120, 118, 138),
+                                );
+                            }
+                        }
+                    }
+                    y += h + 4.0;
+                }
+                if let Some(i) = primero {
+                    primero_visible = i;
+                }
+            });
+
+        if self.eh_idx != primero_visible {
+            self.eh_idx = primero_visible;
+        }
+        if let Some(id) = self.eh_clave {
+            self.eh_ultima.insert(id, primero_visible);
+        }
+        self.eh_podar();
+        self.eh_precargar();
+
+        self.movil_barras_tira(ui, area, p, idx, accent);
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.close_viewer();
+        }
+    }
+
+    /// Barras de la tira: arriba cerrar + página + progreso; abajo ♥, 💾
+    /// y ⬇. Siempre visibles (el scroll es del contenido, no de la UI).
+    fn movil_barras_tira(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        p: &crate::booru::Post,
+        idx: usize,
+        accent: Color32,
+    ) {
+        let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), 54.0));
+        ui.painter()
+            .rect_filled(top, 0.0, Color32::from_black_alpha(205));
+
+        let cerrar = Rect::from_min_size(
+            Pos2::new(top.left() + 6.0, top.top() + 5.0),
+            Vec2::splat(44.0),
+        );
+        let b = ui.put(
+            cerrar,
+            egui::Button::new(RichText::new("×").size(20.0))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE),
+        );
+        let titulo = match self.eh_total {
+            Some(t) => format!("#{}  ·  pág {}/{}", p.id, self.eh_idx + 1, t),
+            None => format!("#{}  ·  pág {}", p.id, self.eh_idx + 1),
+        };
+        ui.painter().text(
+            Pos2::new(cerrar.right() + 10.0, top.center().y),
+            Align2::LEFT_CENTER,
+            titulo,
+            FontId::proportional(14.0),
+            Color32::WHITE,
+        );
+        let total = self.eh_total.unwrap_or(self.eh_urls.len()).max(1);
+        let frac = ((self.eh_idx + 1) as f32 / total as f32).clamp(0.0, 1.0);
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(top.left(), top.bottom() - 2.0),
+                Vec2::new(top.width() * frac, 2.0),
+            ),
+            0.0,
+            accent,
+        );
+        if b.clicked() {
+            self.close_viewer();
+            return;
+        }
+
+        let bar = Rect::from_min_size(
+            Pos2::new(area.left(), area.bottom() - 64.0),
+            Vec2::new(area.width(), 64.0),
+        );
+        ui.painter()
+            .rect_filled(bar, 0.0, Color32::from_black_alpha(205));
+        let margen = 8.0;
+        let w = (bar.width() - margen * 2.0 - 8.0 * 2.0) / 3.0;
+        let alto = 48.0;
+        let y = bar.top() + (bar.height() - alto) / 2.0;
+        let rect_de = |i: usize| {
+            Rect::from_min_size(
+                Pos2::new(bar.left() + margen + i as f32 * (w + 8.0), y),
+                Vec2::new(w, alto),
+            )
+        };
+        let es_fav = self.store.find_favorita(p.fuente, p.id).is_some();
+        let mut accion: Option<Accion> = None;
+        let boton = |ui: &mut egui::Ui, r: Rect, txt: &str, color: Color32| -> bool {
+            ui.put(
+                r,
+                egui::Button::new(RichText::new(txt).size(22.0).color(color))
+                    .fill(Color32::from_rgb(30, 28, 40))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 58, 74)))
+                    .corner_radius(12.0),
+            )
+            .clicked()
+        };
+        if boton(
+            ui,
+            rect_de(0),
+            if es_fav { "♥" } else { "♡" },
+            if es_fav {
+                accent
+            } else {
+                Color32::from_rgb(220, 220, 230)
+            },
+        ) {
+            accion = Some(Accion::Fav);
+        }
+        if boton(ui, rect_de(1), "💾", Color32::from_rgb(220, 220, 230)) {
+            self.save_post(idx);
+        }
+        if boton(ui, rect_de(2), "⬇", Color32::from_rgb(220, 220, 230)) {
+            accion = Some(Accion::Bajar);
+        }
+        match accion {
+            Some(Accion::Fav) => self.toggle_fav(idx),
+            Some(Accion::Bajar) => self.eh_bajar_toggle(),
+            _ => {}
+        }
+    }
+
     fn movil_barras_visor(
         &mut self,
         ui: &mut egui::Ui,
@@ -1180,8 +1779,8 @@ impl FemApp {
             self.movil.hoja = None;
             return;
         };
-        let accent = self.accent;
         let ctx = self.ctx.clone();
+        let pantalla = ctx.content_rect();
         let mut abrir = false;
         let mut guardar = false;
         let mut fav = false;
@@ -1197,9 +1796,23 @@ impl FemApp {
         } else {
             "💾 guardar".into()
         };
-        egui::Window::new("opciones")
+
+        // Fondo: tocar fuera de la hoja la cierra (y no toca la tarjeta).
+        let fondo = egui::Area::new(Id::unique("fh_hoja_fondo"))
+            .order(egui::Order::Middle)
+            .fixed_pos(pantalla.left_top())
+            .constrain(false)
+            .show(&ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+                resp.clicked()
+            });
+
+        let win = egui::Window::new("opciones")
             .id(Id::unique("fh_hoja"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -NAV_H - 8.0))
+            .order(egui::Order::Foreground)
             .resizable(false)
             .collapsible(false)
             .title_bar(false)
@@ -1210,8 +1823,20 @@ impl FemApp {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(&ctx, |ui| {
-                ui.set_width(280.0);
-                ui.label(RichText::new(format!("#{}", p.id)).size(16.0).strong());
+                ui.set_width(300.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("#{}", p.id)).size(16.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let x = ui.add(
+                            egui::Button::new(RichText::new("×").size(22.0))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        );
+                        if x.clicked() {
+                            cerrar = true;
+                        }
+                    });
+                });
                 ui.add_space(6.0);
                 if ui
                     .add_sized(Vec2::new(ui.available_width(), TOQUE), super::btn("abrir"))
@@ -1247,8 +1872,16 @@ impl FemApp {
                 {
                     cerrar = true;
                 }
-                let _ = accent;
             });
+
+        // Tocar fuera de la hoja cierra; dentro, no.
+        let caja = win.map(|w| w.response.rect);
+        let fuera = caja
+            .is_none_or(|r| ctx.input(|i| i.pointer.interact_pos().is_none_or(|p| !r.contains(p))));
+        if fondo.inner && fuera {
+            cerrar = true;
+        }
+
         if abrir {
             self.movil.hoja = None;
             self.movil_abrir(idx);
@@ -1272,6 +1905,15 @@ impl FemApp {
 
     fn movil_status(&mut self, ui: &mut egui::Ui) {
         let ahora = std::time::Instant::now();
+        // En el móvil los avisos técnicos de carga no se muestran: el
+        // visor ya tiene su spinner y su contador. Solo quedan los avisos
+        // útiles (guardada, favorita, error, descarga…).
+        if aviso_tecnico(&self.status) {
+            self.status.clear();
+            self.movil.status_visto.clear();
+            self.movil.status_t0 = None;
+            return;
+        }
         if self.status != self.movil.status_visto {
             self.movil.status_visto = self.status.clone();
             self.movil.status_t0 = Some(ahora);
@@ -1320,6 +1962,22 @@ enum Modo {
     Feed,
     Buscar,
     Favoritas,
+}
+
+/// Avisos que en el móvil sobran: progreso interno de carga/apertura.
+/// El visor ya muestra spinner y contador; el resto son mensajes útiles.
+fn aviso_tecnico(s: &str) -> bool {
+    let s = s.trim();
+    let contador_pagina = s.starts_with("página ")
+        && s.chars().nth(7).is_some_and(|c| c.is_ascii_digit())
+        && !s.contains(": ");
+    s.starts_with("abriendo galería")
+        || s.starts_with("cargando")
+        || contador_pagina
+        || s.starts_with("vídeo")
+        || s.starts_with("preparando vídeo")
+        || s.starts_with("buscando")
+        || s == "fin de la galería"
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -302,14 +302,19 @@ struct EhBajar {
 }
 
 /// Páginas hacia delante que se precargan al mostrar una; la anterior
-/// también se guarda (se recorre en ambos sentidos). Con 4 el lector
-/// puede pasar página casi siempre sin esperar a la red.
-const EH_ADELANTE: usize = 4;
+/// también se guarda (se recorre en ambos sentidos). Con 8 el lector
+/// puede pasar varias páginas seguidas sin esperar a la red, sin
+/// llenar la memoria del teléfono con una galería entera.
+const EH_ADELANTE: usize = 8;
 
 /// Peticiones de página en vuelo a la vez, contando la visible. Con 3
 /// siempre hay una o dos por delante mientras se lee, sin saturar
 /// E-Hentai (cada petición conserva su pausa de cortesía).
 const EH_EN_VUELO: usize = 3;
+
+/// Margen (en páginas) con el que se pide el siguiente bloque de URLs:
+/// al acercarse al final de las conocidas, no al llegar a la última.
+const EH_MARGEN_BLOQUE: usize = 2;
 
 /// Guardado de una página concreta pedido desde la cuadrícula (💾 de la
 /// hoja de opciones): qué tarjeta, qué página y con qué nombre.
@@ -912,7 +917,21 @@ impl FemApp {
                         egui::TextureOptions::LINEAR,
                     );
                     let tex = Tex { handle, w, h };
-                    if self.eh_idx == idx {
+                    if self.tira_activa() {
+                        // En la tira todas las páginas viven en la caché y
+                        // se pintan en su hueco del scroll; no hay «página
+                        // suelta» en `full`.
+                        self.eh_cache.insert(idx, EhCache { tex, bytes });
+                        if self.eh_idx == idx {
+                            self.full_loading = false;
+                            if let Some(id) = self.eh_clave {
+                                self.eh_ultima.insert(id, idx);
+                            }
+                        }
+                        if debug {
+                            eprintln!("[fh] tira: página {idx} lista");
+                        }
+                    } else if self.eh_idx == idx {
                         // Es la visible: se pinta ya (también si acaba de
                         // cambiar de página mientras esta llegaba).
                         self.full = Some(tex);
@@ -1432,6 +1451,10 @@ impl FemApp {
     /// vuelo (incluida la visible): no se satura a E-Hentai ni a la
     /// cola del visor, y la cadena se sostiene sola al llegar cada una.
     fn eh_precargar(&mut self) {
+        if self.tira_activa() {
+            self.tira_precargar();
+            return;
+        }
         let Some(id) = self.eh_clave else { return };
         for idx in paginas_a_precargar(self.eh_idx, self.eh_urls.len()) {
             if self.eh_pidiendo.len() >= EH_EN_VUELO {
@@ -1451,31 +1474,93 @@ impl FemApp {
                 url,
             });
         }
-        // La página siguiente no tiene URL: hay que traer el bloque que
-        // viene (si no, el → del usuario tendría que esperar a red).
-        if self.eh_mas
-            && !self.eh_pendiente
-            && !self.eh_bloque_pidiendo
-            && self.eh_idx + 1 >= self.eh_urls.len()
-        {
-            self.eh_bloque_pidiendo = true;
-            if std::env::var_os("FH_DEBUG").is_some() {
-                eprintln!("[fh] bloque {} pedido por precarga", self.eh_bloque);
+        self.pedir_bloque_si_falta();
+    }
+
+    /// La tira vertical necesita la página visible y las siguientes de
+    /// la ventana (no solo las de delante: la primera puede faltar al
+    /// hacer scroll rápido).
+    fn tira_precargar(&mut self) {
+        let Some(id) = self.eh_clave else { return };
+        let inicio = self.eh_idx;
+        for idx in inicio..=inicio + EH_ADELANTE {
+            if self.eh_pidiendo.len() >= EH_EN_VUELO {
+                break;
             }
-            let _ = self.tx_view.send(ViewJob::EhGaleria {
+            if idx >= self.eh_urls.len()
+                || self.eh_cache.contains_key(&idx)
+                || self.eh_pidiendo.contains(&idx)
+            {
+                continue;
+            }
+            let url = self.eh_urls[idx].clone();
+            self.eh_pidiendo.insert(idx);
+            let _ = self.tx_view.send(ViewJob::EhImagen {
                 gen_id: self.gen_id,
                 id,
-                url: self.eh_url.clone(),
-                bloque: self.eh_bloque,
+                idx,
+                url,
             });
         }
+        self.pedir_bloque_si_falta();
+    }
+
+    /// La página siguiente no tiene URL todavía: se pide el bloque que
+    /// viene con margen, para que el paso de un bloque a otro no se
+    /// note (si se pidiera al llegar a la última, siempre habría parón).
+    fn pedir_bloque_si_falta(&mut self) {
+        let Some(id) = self.eh_clave else { return };
+        if !self.eh_mas || self.eh_pendiente || self.eh_bloque_pidiendo || self.eh_urls.is_empty() {
+            return;
+        }
+        if self.eh_idx + EH_ADELANTE + EH_MARGEN_BLOQUE < self.eh_urls.len() {
+            return;
+        }
+        self.eh_bloque_pidiendo = true;
+        if std::env::var_os("FH_DEBUG").is_some() {
+            eprintln!("[fh] bloque {} pedido por precarga", self.eh_bloque);
+        }
+        let _ = self.tx_view.send(ViewJob::EhGaleria {
+            gen_id: self.gen_id,
+            id,
+            url: self.eh_url.clone(),
+            bloque: self.eh_bloque,
+        });
     }
 
     /// La caché solo retiene la ventana de la página visible: sin esto
     /// crecería sin límite (texturas + bytes) al recorrer la galería.
     fn eh_podar(&mut self) {
         let idx = self.eh_idx;
-        self.eh_cache.retain(|&i, _| en_ventana_cache(i, idx));
+        if self.tira_activa() {
+            // La tira conserva un par de páginas por detrás (si se sube
+            // con el dedo) y la ventana de delante.
+            self.eh_cache
+                .retain(|&i, _| i + 2 >= idx && i <= idx + EH_ADELANTE);
+        } else {
+            self.eh_cache.retain(|&i, _| en_ventana_cache(i, idx));
+        }
+    }
+
+    /// En Android, con «Tira» elegida y una galería abierta, el visor
+    /// pinta las páginas seguidas en vertical en vez de una a una.
+    fn tira_activa(&self) -> bool {
+        cfg!(target_os = "android")
+            && self.eh_clave.is_some()
+            && self.store.perfil.lectura == data::Lectura::Tira
+    }
+
+    /// Al entrar en la tira, la página que estaba en el visor pasa a la
+    /// caché: así se pinta en su hueco sin volver a pedirla.
+    #[cfg(target_os = "android")]
+    fn tira_entrar(&mut self) {
+        if let (Some(v), Some(tex), Some(bytes)) = (
+            self.eh_visible.take(),
+            self.full.take(),
+            self.full_bytes.take(),
+        ) {
+            self.eh_cache.insert(v, EhCache { tex, bytes });
+        }
     }
 
     // ---------- descarga completa de la galería ----------
