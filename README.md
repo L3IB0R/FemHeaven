@@ -232,3 +232,8 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - [x] M31 — pulido táctil: toque largo con hoja de opciones, swipe de
       página acumulado, botón «abrir vídeo» y tarjetas con id estable
 - [x] M32 — v0.7: versión 0.7.0, icono del lanzador y firma propia del APK
+- [x] M33 — v0.7.1: sin marco blanco al deslizar la cuadrícula (el
+      «hover» del dedo ya no pinta borde en el móvil), precarga más
+      amplia en las galerías (4 páginas, 3 en vuelo) y páginas que se
+      cambian sin esperar a la anterior; el 💾 de una tarjeta guarda la
+      última página leída (numerada `-pNNN`) en vez de la portada

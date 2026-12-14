@@ -1187,6 +1187,16 @@ impl FemApp {
         let mut fav = false;
         let mut cerrar = false;
         let es_fav = self.store.find_favorita(p.fuente, p.id).is_some();
+        // En una galería, «guardar» baja la última página leída (o la
+        // portada si aún no se abrió): el botón lo dice para no confundir.
+        let texto_guardar = if p.fuente == Source::EHentai {
+            match self.eh_ultima.get(&p.id) {
+                Some(&n) => format!("💾 guardar pág. {}", n + 1),
+                None => "💾 guardar portada".into(),
+            }
+        } else {
+            "💾 guardar".into()
+        };
         egui::Window::new("opciones")
             .id(Id::unique("fh_hoja"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -NAV_H - 8.0))
@@ -1225,7 +1235,7 @@ impl FemApp {
                 if ui
                     .add_sized(
                         Vec2::new(ui.available_width(), TOQUE),
-                        super::btn("💾 guardar"),
+                        super::btn(&texto_guardar),
                     )
                     .clicked()
                 {

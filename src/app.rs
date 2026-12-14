@@ -262,6 +262,16 @@ fn en_ventana_cache(i: usize, idx: usize) -> bool {
     i + 1 >= idx && i <= idx + EH_ADELANTE
 }
 
+/// Dónde acaban las páginas bajadas: en el móvil, la Galería del
+/// teléfono; en el escritorio, `descargas/`.
+fn destino_descargas() -> &'static str {
+    if cfg!(target_os = "android") {
+        "en la Galería"
+    } else {
+        "en descargas/"
+    }
+}
+
 #[derive(Clone)]
 struct Tex {
     handle: egui::TextureHandle,
@@ -292,12 +302,23 @@ struct EhBajar {
 }
 
 /// Páginas hacia delante que se precargan al mostrar una; la anterior
-/// también se guarda (se recorre en ambos sentidos).
-const EH_ADELANTE: usize = 2;
+/// también se guarda (se recorre en ambos sentidos). Con 4 el lector
+/// puede pasar página casi siempre sin esperar a la red.
+const EH_ADELANTE: usize = 4;
 
-/// Peticiones de página en vuelo a la vez, contando la visible. Con 2
-/// la precarga avanza página a página sin dejar la cola saturada.
-const EH_EN_VUELO: usize = 2;
+/// Peticiones de página en vuelo a la vez, contando la visible. Con 3
+/// siempre hay una o dos por delante mientras se lee, sin saturar
+/// E-Hentai (cada petición conserva su pausa de cortesía).
+const EH_EN_VUELO: usize = 3;
+
+/// Guardado de una página concreta pedido desde la cuadrícula (💾 de la
+/// hoja de opciones): qué tarjeta, qué página y con qué nombre.
+#[derive(Clone)]
+struct EhGuardar {
+    id: u64,
+    pag: usize,
+    base: String,
+}
 
 pub struct FemApp {
     ctx: egui::Context,
@@ -387,9 +408,12 @@ pub struct FemApp {
     eh_bloque_pidiendo: bool,
     /// Descarga completa de la galería en curso (None = no hay).
     eh_bajar: Option<EhBajar>,
-    /// Guardar la primera galería pedida (S desde la cuadrícula).
-    eh_guardar: bool,
-    eh_guardar_base: String,
+    /// Guardado de una página concreta pedido desde la cuadrícula
+    /// (💾 de la hoja). La galería no hace falta tenerla abierta.
+    eh_guardar: Option<EhGuardar>,
+    /// Última página vista de cada galería (id → índice 0-based): el 💾
+    /// de la tarjeta guarda ESA página, no la portada.
+    eh_ultima: HashMap<u64, usize>,
     /// Último estado de foco visto (traza FH_DEBUG).
     foco_antes: Option<bool>,
     /// Reproductor interno: el vídeo se ve DENTRO de la app.
@@ -529,8 +553,8 @@ impl FemApp {
             eh_pidiendo: HashSet::new(),
             eh_bloque_pidiendo: false,
             eh_bajar: None,
-            eh_guardar: false,
-            eh_guardar_base: String::new(),
+            eh_guardar: None,
+            eh_ultima: HashMap::new(),
             foco_antes: None,
             video: None,
             menu_video: false,
@@ -767,9 +791,38 @@ impl FemApp {
                     bloque,
                     urls,
                     total,
-                } if gen_id == self.gen_id && self.eh_clave == Some(id) => {
+                } if gen_id == self.gen_id
+                    && (self.eh_clave == Some(id)
+                        || self.eh_guardar.as_ref().is_some_and(|g| g.id == id)) =>
+                {
                     if debug {
                         eprintln!("[fh] galería #{id} bloque {bloque}: {} págs", urls.len());
+                    }
+                    // 💾 desde la hoja de una tarjeta: se guarda la página
+                    // que se estaba leyendo, sin abrir el visor.
+                    if let Some(g) = self.eh_guardar.clone().filter(|g| g.id == id) {
+                        if bloque == g.pag / 20 {
+                            self.eh_guardar = None;
+                            match urls.get(g.pag % 20) {
+                                Some(u) => {
+                                    let base = format!("{}-p{:03}", g.base, g.pag + 1);
+                                    let _ = self.tx_view.send(ViewJob::SaveEh {
+                                        gen_id: self.gen_id,
+                                        url: u.clone(),
+                                        base,
+                                    });
+                                    self.status = format!("guardando página {}…", g.pag + 1);
+                                }
+                                None => {
+                                    self.status = format!("la galería #{id} no tiene esa página");
+                                }
+                            }
+                        }
+                        // Si el visor no está en esta galería, el bloque
+                        // era solo para el guardado: no se toca nada más.
+                        if self.eh_clave != Some(id) {
+                            return;
+                        }
                     }
                     self.eh_bloque_pidiendo = false;
                     if let Some(t) = total {
@@ -783,19 +836,6 @@ impl FemApp {
                             self.full_loading = false;
                             self.status = format!("galería #{id} vacía");
                         } else {
-                            // Guardado programado desde la cuadrícula (S):
-                            // se escribe la primera página al llegar.
-                            if self.eh_guardar
-                                && let Some(u) = self.eh_urls.first().cloned()
-                            {
-                                self.eh_guardar = false;
-                                let base = std::mem::take(&mut self.eh_guardar_base);
-                                let _ = self.tx_view.send(ViewJob::SaveEh {
-                                    gen_id: self.gen_id,
-                                    url: u,
-                                    base,
-                                });
-                            }
                             self.eh_idx = 0;
                             self.cargar_pagina_eh();
                         }
@@ -824,8 +864,18 @@ impl FemApp {
                     }
                 }
                 Msg::EhGaleriaFail { gen_id, id, msg }
-                    if gen_id == self.gen_id && self.eh_clave == Some(id) =>
+                    if gen_id == self.gen_id
+                        && (self.eh_clave == Some(id)
+                            || self.eh_guardar.as_ref().is_some_and(|g| g.id == id)) =>
                 {
+                    // El bloque era para guardar una página de la tarjeta.
+                    if self.eh_guardar.as_ref().is_some_and(|g| g.id == id) {
+                        self.eh_guardar = None;
+                        self.status = format!("galería #{id}: {msg}");
+                        if self.eh_clave != Some(id) {
+                            return;
+                        }
+                    }
                     self.eh_bloque_pidiendo = false;
                     if self.eh_pendiente {
                         // El usuario esperaba ese bloque para avanzar.
@@ -869,6 +919,9 @@ impl FemApp {
                         self.full_bytes = Some(bytes);
                         self.eh_visible = Some(idx);
                         self.full_loading = false;
+                        if let Some(id) = self.eh_clave {
+                            self.eh_ultima.insert(id, idx);
+                        }
                         self.status = match self.eh_total {
                             Some(t) => format!("página {}/{t}", idx + 1),
                             None => format!("página {}", idx + 1),
@@ -1346,6 +1399,9 @@ impl FemApp {
             self.full_bytes = Some(c.bytes);
             self.eh_visible = Some(self.eh_idx);
             self.full_loading = false;
+            if let Some(id) = self.eh_clave {
+                self.eh_ultima.insert(id, self.eh_idx);
+            }
             self.status = texto;
             self.eh_podar();
             self.eh_precargar();
@@ -1434,7 +1490,11 @@ impl FemApp {
             if std::env::var_os("FH_DEBUG").is_some() {
                 eprintln!("[fh] descarga detenida ({} páginas)", b.hechas);
             }
-            self.status = format!("descarga detenida: {} páginas en descargas/", b.hechas);
+            self.status = format!(
+                "descarga detenida: {} páginas {}",
+                b.hechas,
+                destino_descargas()
+            );
             return;
         }
         let Some(p) = self
@@ -1506,7 +1566,11 @@ impl FemApp {
                         );
                     }
                     self.status = if b.fallidas == 0 {
-                        format!("galería guardada: {} páginas en descargas/", b.hechas)
+                        format!(
+                            "galería guardada: {} páginas {}",
+                            b.hechas,
+                            destino_descargas()
+                        )
                     } else {
                         format!(
                             "galería guardada: {} páginas ({} fallidas)",
@@ -1542,23 +1606,24 @@ impl FemApp {
     /// Flecha derecha dentro de una galería: siguiente página; al acabar,
     /// la siguiente galería de la cuadrícula.
     fn eh_pag_sig(&mut self) {
-        // Si aún baja una página (o el bloque), la tecla espera: avanzar
-        // a ciegas desincroniza el visor y repite peticiones.
-        if self.full_loading {
-            return;
-        }
         if self.eh_idx + 1 < self.eh_urls.len() {
+            // Se puede avanzar aunque la página anterior siga cargando:
+            // las peticiones en vuelo se guardan en caché al llegar.
             self.eh_idx += 1;
             self.cargar_pagina_eh();
-        } else if self.eh_mas && !self.eh_pendiente {
-            // Faltan páginas. Si el bloque ya viene pedido (precarga),
-            // solo hace falta esperar a que llegue y avanzar con él.
-            self.eh_pendiente = true;
-            self.full_loading = true;
-            self.status = "cargando más páginas…".into();
+        } else if self.eh_mas {
+            // Faltan páginas: se pide el bloque (si no viene ya) y se
+            // espera; sin este «ya pedido» se saltaba a la tarjeta
+            // siguiente con páginas aún por leer.
+            if !self.eh_pendiente {
+                self.eh_pendiente = true;
+                self.full_loading = true;
+                self.status = "cargando más páginas…".into();
+            }
             if !self.eh_bloque_pidiendo
                 && let Some(id) = self.eh_clave
             {
+                self.eh_bloque_pidiendo = true;
                 let _ = self.tx_view.send(ViewJob::EhGaleria {
                     gen_id: self.gen_id,
                     id,
@@ -1568,6 +1633,9 @@ impl FemApp {
             }
         } else {
             // Fin de la galería: la siguiente tarjeta.
+            if let Some(id) = self.eh_clave {
+                self.eh_ultima.insert(id, self.eh_idx);
+            }
             self.eh_clave = None;
             self.step(1);
         }
@@ -1576,13 +1644,15 @@ impl FemApp {
     /// Flecha izquierda dentro de una galería: página anterior; al llegar
     /// al principio, la galería anterior de la cuadrícula.
     fn eh_pag_ant(&mut self) {
-        if self.full_loading {
-            return;
-        }
         if self.eh_idx > 0 {
+            // La página anterior casi siempre está en caché: cambiar de
+            // página mientras carga otra ya no bloquea el gesto.
             self.eh_idx -= 1;
             self.cargar_pagina_eh();
         } else {
+            if let Some(id) = self.eh_clave {
+                self.eh_ultima.insert(id, self.eh_idx);
+            }
             self.eh_clave = None;
             self.step(-1);
         }
@@ -1813,7 +1883,13 @@ impl FemApp {
         let Some(p) = self.active_list().get(idx).cloned() else {
             return;
         };
-        let base = self.file_base(&p);
+        let mut base = self.file_base(&p);
+        // En una galería cada página lleva su número en el nombre: son
+        // archivos distintos (antes la página 5 pisaba el nombre de la
+        // 1 y parecía que se guardaba siempre la primera).
+        if p.fuente == Source::EHentai && self.eh_clave == Some(p.id) {
+            base.push_str(&format!("-p{:03}", self.eh_idx + 1));
+        }
         if p.save_url().is_empty() {
             self.status = format!("{}: sin archivo", p.id);
             return;
@@ -1849,16 +1925,22 @@ impl FemApp {
                     self.status = format!("guardando página {}…", self.eh_idx + 1);
                 }
             } else {
-                // Sin galería abierta: se pide y se guarda al llegar.
-                self.eh_guardar = true;
-                self.eh_guardar_base = base;
+                // Sin galería abierta: se guarda la ÚLTIMA página leída
+                // de esa tarjeta (la portada si nunca se abrió). Se pide
+                // el bloque que la contiene y, al llegar, se baja.
+                let pag = self.eh_ultima.get(&p.id).copied().unwrap_or(0);
+                self.eh_guardar = Some(EhGuardar {
+                    id: p.id,
+                    pag,
+                    base,
+                });
                 let _ = self.tx_view.send(ViewJob::EhGaleria {
                     gen_id: self.gen_id,
                     id: p.id,
                     url: p.view.clone(),
-                    bloque: 0,
+                    bloque: pag / 20,
                 });
-                self.status = format!("preparando galería #{} para guardar…", p.id);
+                self.status = format!("preparando página {} para guardar…", pag + 1);
             }
             return;
         }
@@ -3985,7 +4067,9 @@ fn paint_cell(
     if focused {
         ui.painter()
             .rect_stroke(rect, 6.0, Stroke::new(2.5, accent), StrokeKind::Outside);
-    } else if resp.hovered() {
+    } else if !cfg!(target_os = "android") && resp.hovered() {
+        // El ratón sí marca la tarjeta; en el móvil «hover» es el dedo
+        // apoyado al deslizar y dibujaba un marco blanco a parpadeos.
         ui.painter().rect_stroke(
             rect,
             6.0,
@@ -4189,9 +4273,10 @@ mod tests {
     /// conocida: ni se pasa, ni pide la actual, ni se sale del rango (v0.6).
     #[test]
     fn precarga_solo_las_siguientes() {
-        // En la página 0 con 10 URLs: las dos siguientes.
-        assert_eq!(paginas_a_precargar(0, 10), vec![1, 2]);
-        // A dos de la última: solo la inmediata (la otra aún no existe).
+        // En la página 0 con 10 URLs: las EH_ADELANTE siguientes.
+        let esperado: Vec<usize> = (1..=EH_ADELANTE).collect();
+        assert_eq!(paginas_a_precargar(0, 10), esperado);
+        // A dos de la última: solo las que existen (ni una más).
         assert_eq!(paginas_a_precargar(7, 9), vec![8]);
         // En la última conocida: nada que pedir (vendrá con el bloque).
         assert_eq!(paginas_a_precargar(8, 9), Vec::<usize>::new());
@@ -4201,16 +4286,17 @@ mod tests {
     }
 
     /// La caché solo retiene la ventana de la visible: la anterior (para
-    /// el ←) y las dos siguientes; fuera de ahí se poda.
+    /// el ←) y las `EH_ADELANTE` siguientes; fuera de ahí se poda.
     #[test]
     fn ventana_cache_corta() {
-        assert!(en_ventana_cache(4, 5)); // la anterior
-        assert!(en_ventana_cache(7, 5)); // +2, el borde
-        assert!(!en_ventana_cache(3, 5)); // demasiado atrás
-        assert!(!en_ventana_cache(8, 5)); // demasiado adelante
+        let idx = 5;
+        assert!(en_ventana_cache(idx - 1, idx)); // la anterior
+        assert!(en_ventana_cache(idx + EH_ADELANTE, idx)); // el borde
+        assert!(!en_ventana_cache(idx - 2, idx)); // demasiado atrás
+        assert!(!en_ventana_cache(idx + EH_ADELANTE + 1, idx)); // demasiado adelante
         // Página 0: no hay anterior y no se desborda el usize.
         assert!(en_ventana_cache(0, 0));
-        assert!(en_ventana_cache(2, 0));
-        assert!(!en_ventana_cache(3, 0));
+        assert!(en_ventana_cache(EH_ADELANTE, 0));
+        assert!(!en_ventana_cache(EH_ADELANTE + 1, 0));
     }
 }
