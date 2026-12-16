@@ -27,8 +27,11 @@ hecho a tu gusto. Hecho en Rust + egui.
 
 Con **E-Hentai** las flechas `→` `←` recorren las **páginas** de la galería
 abierta (las siguientes vienen precargadas y los bloques de 20 se piden
-sobre la marcha) y al terminar se salta a la siguiente galería de la
-cuadrícula. El botón `⤓ galería` —o la tecla `D`— **descarga la galería
+sobre la marcha) y **al llegar a la última se queda en ella** (igual que en
+la primera al retroceder): no salta a otra galería. Al abrir una tarjeta se
+muestra su **vista previa** (miniatura, título, artista/subidor y tags
+buscables con un toque, datos) con **continuar en la página N** si ya la
+habías empezado. El botón `⤓ galería` —o la tecla `D`— **descarga la galería
 completa** en `descargas/` con el progreso en el propio botón; si lo
 cortas, al retomarlo sigue donde estaba porque lo ya guardado se salta.
 El combo de **idioma** (`español`, `english`, `translated`…) solo aparece
@@ -79,16 +82,15 @@ En el visor de un vídeo:
 La misma app, con la interfaz **rediseñada para el dedo** (la de escritorio
 sigue intacta):
 
-- **Barra inferior** con cinco secciones: 🏠 Feed · 🔍 Buscar · ⭐ Favoritas ·
-  📚 Colecciones · ⚙ Perfil.
+- **Barra inferior** con cuatro secciones: 🏠 Feed · 🔍 Buscar · ⭐ Favoritas ·
+  ⚙ Perfil.
 - **Cuadrícula** a dos columnas (tres en pantallas grandes) y **visor
   inmersivo** a pantalla completa: pellizco para acercar, doble toque para
   ampliar, arrastre lateral para cambiar de página y toque central para
   ocultar las barras.
-- **Toque largo** en una tarjeta abre su hoja: abrir · favorita · guardar ·
-  📚 colecciones (con sub-hoja para añadir/quitar y crear una nueva).
+- **Toque largo** en una tarjeta abre su hoja: abrir · favorita · guardar.
 - **Atrás** con el gesto desde el borde o la tecla del sistema: cierra la
-  hoja, luego el visor, luego la colección y al final deja salir a Android.
+  vista previa, la hoja, el visor y al final deja salir a Android.
 - **Seguir leyendo**: carrusel en el Feed con lo que estabas leyendo; al
   tocarlo se abre la galería por esa misma página. La **Tira** acepta
   toques en su barra de progreso para saltar.
@@ -119,7 +121,7 @@ Los datos viven en el almacenamiento interno de la app
 ├── avatar.png        tu foto de perfil
 ├── favoritas/        copias de tus favoritas
 ├── favoritas.json    índice: tags, fuente, id, fecha
-├── colecciones.json  carpetas temáticas de favoritas
+├── colecciones.json  colecciones antiguas (se conserva sin mostrarse)
 ├── lecturas.json     progreso de lectura (últimas 30 galerías)
 ├── exportaciones/    imágenes exportadas con ratio/resolución
 ├── descargas/        todas las descargas normales
@@ -170,9 +172,9 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - **Solo dentro del perfil** (Perfil → Exportar): formato
   `original / 9:16 / 1:1 / 16:9`, resolución `original / 720p / 1080p /
   1440p / 4K` y «exportar todas». Por defecto todo se guarda tal cual.
-- **Colecciones**: crea carpetas en la barra de Favoritas, mete imágenes
-  con «esta imagen →» y filtra con «ver:».
 - **▶ pase de favoritas**: pase automático cada 3 segundos.
+- Las **colecciones** dejaron de mostrarse en v0.9.3: tus favoritas siguen
+  intactas y el archivo antiguo se conserva en `colecciones.json`.
 
 ## Teclas
 
@@ -185,8 +187,8 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 
 **Visor**
 - `←` `→` — imagen anterior / siguiente (en E-Hentai: página de la
-  galería —las siguientes vienen precargadas—; al terminar, la
-  siguiente galería)
+  galería —las siguientes vienen precargadas—; al llegar a la última o a
+  la primera se queda en ella, sin saltar a otra galería)
 - rueda del ratón — zoom · arrastrar — mover
 - `+` `-` — zoom · `0` / `r` — reset
 - `F` — favorita · `S` — guardar la imagen
@@ -276,6 +278,13 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       miniatura borrosa. El salto de la tira se mantiene fijo mientras
       llegan las imágenes y abrir una tarjeta usa su **id**, no su
       posición (si el listado se refresca, abre el contenido correcto)
+- [x] M40 — v0.9.3: en E-Hentai las flechas **se quedan en la última
+      página** (y en la primera) al llegar al borde: ya no saltan a otra
+      galería. La vista previa ofrece **continuar en la página N** si ya
+      habías empezado (o «desde el principio»). Se retiraron las
+      **colecciones** de la interfaz (pestaña, barra de Favoritas y hoja):
+      la barra móvil queda en cuatro secciones; tus favoritas y el archivo
+      `colecciones.json` se conservan intactos
 - [x] M39 — v0.9.2: **vista previa de galerías E-Hentai** al tocar una
       tarjeta: miniatura, título, artista y subidor buscables con un
       toque (búsqueda `artist:` / `uploader:` en E-Hentai), datos

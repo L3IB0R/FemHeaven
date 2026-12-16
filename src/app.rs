@@ -246,6 +246,17 @@ fn cierra_visores_fav(tab: Tab, view_idx: Option<usize>, fav_len: usize) -> bool
     tab == Tab::Favoritas && view_idx.is_some_and(|idx| idx >= fav_len)
 }
 
+/// Página vecina dentro de una galería E-Hentai: nunca sale de su rango.
+fn pagina_vecina(idx: usize, disponibles: usize, delta: i32) -> Option<usize> {
+    if delta > 0 {
+        (idx + 1 < disponibles).then_some(idx + 1)
+    } else if delta < 0 {
+        idx.checked_sub(1)
+    } else {
+        None
+    }
+}
+
 /// Páginas siguientes que conviene pedir al mostrar la `idx` de una
 /// galería con `conocidas` URLs ya descargadas (la ventana es corta:
 /// solo las que existen; las que falten vendrán con el bloque `?p=`).
@@ -359,9 +370,6 @@ pub struct FemApp {
     /// Borradores para añadir tags al feed desde el perfil.
     nuevo_gusto: String,
     nuevo_artista: String,
-    /// Colección visible en Favoritas (None = todas) y borrador de nombre.
-    coleccion_activa: Option<String>,
-    nueva_colec: String,
     /// Próximo salto del pase de diapositivas (None = parado).
     slide_next: Option<Instant>,
 
@@ -585,8 +593,6 @@ impl FemApp {
             feed_posts: Vec::new(),
             nuevo_gusto: String::new(),
             nuevo_artista: String::new(),
-            coleccion_activa: None,
-            nueva_colec: String::new(),
             slide_next: None,
             focus: 0,
             focus_scroll: false,
@@ -910,13 +916,25 @@ impl FemApp {
                         }
                     }
                     self.eh_bloque_pidiendo = false;
+                    let recibidas = urls.len();
                     if let Some(t) = total {
                         self.eh_total = Some(t);
                     }
-                    self.eh_mas = urls.len() >= 20;
                     self.eh_bloque = bloque + 1;
+                    // Cuántas páginas quedan según el total real de la
+                    // galería. E-Hentai «recorta» un `?p=` fuera de rango a
+                    // la última página y devolvería URLs repetidas: si el
+                    // total ya está completo no hay bloque siguiente.
+                    let quedan = |urls: &[String], total: Option<usize>| match total {
+                        Some(t) => urls.len() < t,
+                        None => recibidas >= 20,
+                    };
                     if bloque == 0 {
                         self.eh_urls = urls;
+                        if let Some(t) = self.eh_total {
+                            self.eh_urls.truncate(t);
+                        }
+                        self.eh_mas = quedan(&self.eh_urls, self.eh_total);
                         if self.eh_urls.is_empty() {
                             self.full_loading = false;
                             self.status = format!("galería #{id} vacía");
@@ -936,38 +954,54 @@ impl FemApp {
                                 self.eh_pedir_bloque();
                             }
                         }
-                    } else if urls.is_empty() {
-                        // No hay más páginas: fin de la galería.
-                        self.eh_pendiente = false;
-                        self.full_loading = false;
-                        self.eh_mas = false;
-                        self.eh_destino = None;
-                        self.status = "fin de la galería".into();
                     } else {
-                        let base = self.eh_urls.len();
-                        self.eh_urls.extend(urls);
-                        if let Some(destino) = self.eh_destino {
-                            // El salto pedido ya tiene URL: se va allí.
-                            if destino < self.eh_urls.len() {
-                                self.eh_destino = None;
-                                self.eh_idx = destino;
-                                #[cfg(target_os = "android")]
-                                if self.tira_activa() {
-                                    self.movil.tira_salto = Some(destino);
+                        // Solo páginas nuevas: si el servidor repite las
+                        // que ya tenemos, ya no hay más.
+                        let mut nuevos: Vec<String> = urls
+                            .into_iter()
+                            .filter(|u| !self.eh_urls.contains(u))
+                            .collect();
+                        if let Some(t) = self.eh_total {
+                            let faltan = t.saturating_sub(self.eh_urls.len());
+                            nuevos.truncate(faltan);
+                        }
+                        if nuevos.is_empty() {
+                            // No hay más páginas: fin de la galería.
+                            self.eh_pendiente = false;
+                            self.full_loading = false;
+                            self.eh_mas = false;
+                            self.eh_destino = None;
+                            self.status = "fin de la galería".into();
+                        } else {
+                            let base = self.eh_urls.len();
+                            self.eh_urls.extend(nuevos);
+                            self.eh_mas = self
+                                .eh_total
+                                .map(|t| self.eh_urls.len() < t)
+                                .unwrap_or(recibidas >= 20);
+                            if let Some(destino) = self.eh_destino {
+                                // El salto pedido ya tiene URL: se va allí.
+                                if destino < self.eh_urls.len() {
+                                    self.eh_destino = None;
+                                    self.eh_idx = destino;
+                                    #[cfg(target_os = "android")]
+                                    if self.tira_activa() {
+                                        self.movil.tira_salto = Some(destino);
+                                    }
+                                    self.cargar_pagina_eh();
+                                } else {
+                                    // Todavía no: otro bloque más.
+                                    self.eh_pedir_bloque();
                                 }
+                            } else if self.eh_pendiente {
+                                self.eh_pendiente = false;
+                                self.eh_idx = base;
                                 self.cargar_pagina_eh();
                             } else {
-                                // Todavía no: otro bloque más.
-                                self.eh_pedir_bloque();
+                                // Bloque pedido por la precarga: con las URLs
+                                // nuevas ya se puede seguir bajando páginas.
+                                self.eh_precargar();
                             }
-                        } else if self.eh_pendiente {
-                            self.eh_pendiente = false;
-                            self.eh_idx = base;
-                            self.cargar_pagina_eh();
-                        } else {
-                            // Bloque pedido por la precarga: con las URLs
-                            // nuevas ya se puede seguir bajando páginas.
-                            self.eh_precargar();
                         }
                     }
                     // Si la galería se estaba descargando, el bloque nuevo
@@ -1229,21 +1263,7 @@ impl FemApp {
     }
 
     fn rebuild_fav_posts(&mut self) {
-        let filtro = self.coleccion_activa.clone();
-        let cols = &self.store.colecciones;
-        self.fav_posts = self
-            .store
-            .favoritas
-            .iter()
-            .filter(|f| match &filtro {
-                None => true,
-                Some(name) => cols
-                    .iter()
-                    .find(|c| &c.nombre == name)
-                    .is_some_and(|c| c.items.contains(&(f.fuente, f.id))),
-            })
-            .map(favorita_to_post)
-            .collect();
+        self.fav_posts = self.store.favoritas.iter().map(favorita_to_post).collect();
         // El visor de favoritas se regula con su propia lista: si al quitar
         // una se queda sin sitio, se cierra. En las demás pestañas `view_idx`
         // apunta a OTRA lista (los posts de la galería), así que no toca.
@@ -1350,39 +1370,6 @@ impl FemApp {
         self.suelto = Some(p);
         self.tags.clear();
         self.show_post(0);
-    }
-
-    /// Añade `p` a favoritas si no lo estaba (las colecciones temáticas
-    /// viven dentro de favoritas). La descarga va en segundo plano.
-    #[cfg(target_os = "android")]
-    fn favoritear(&mut self, p: &Post) {
-        if self.store.find_favorita(p.fuente, p.id).is_some() {
-            return;
-        }
-        let fav = data::Favorita {
-            id: p.id,
-            fuente: p.fuente,
-            tags: p.tags.clone(),
-            score: p.score,
-            thumb: p.thumb.clone(),
-            view: p.view.clone(),
-            full: p.full.clone(),
-            width: p.width,
-            height: p.height,
-            is_video: p.is_video,
-            archivo: String::new(),
-            fecha: now_secs(),
-        };
-        self.store.add_favorita(fav);
-        let base = self.file_base(p);
-        if !p.save_url().is_empty() {
-            let _ = self.tx_view.send(ViewJob::Fav {
-                id: p.id,
-                fuente: p.fuente,
-                url: p.save_url().to_string(),
-                base,
-            });
-        }
     }
 
     /// Alterna la favorita en la posición `idx` de la lista activa.
@@ -1600,6 +1587,17 @@ impl FemApp {
 
     // ---------- E-Hentai: galerías y páginas ----------
 
+    /// Página guardada de una galería E-Hentai (0-based), si se empezó a leer.
+    fn progreso_eh(&self, id: u64) -> Option<usize> {
+        self.eh_ultima.get(&id).copied().or_else(|| {
+            self.store
+                .lecturas
+                .iter()
+                .find(|l| l.fuente == Source::EHentai && l.id == id)
+                .map(|l| l.pagina)
+        })
+    }
+
     /// Abre la vista previa de una galería de E-Hentai y pide sus datos.
     fn abrir_vista_eh(&mut self, p: &Post) {
         self.eh_vista = Some(EhVista {
@@ -1629,22 +1627,37 @@ impl FemApp {
     }
 
     /// Abre la galería desde la vista previa (sin volver a pasar por ella).
-    fn abrir_eh_ahora(&mut self, p: Post) {
+    /// Con `pagina = Some(n)` retoma por esa página; si no, empieza por la 1.
+    fn abrir_eh_ahora(&mut self, p: Post, pagina: Option<usize>) {
+        let pid = p.id;
         self.eh_vista = None;
         #[cfg(target_os = "android")]
         {
             self.movil.barras = true;
             self.movil.tira_salto = None;
+            self.movil.tira_pin = None;
         }
         if let Some(idx) = self
             .active_list()
             .iter()
-            .position(|q| q.fuente == p.fuente && q.id == p.id)
+            .position(|q| q.fuente == p.fuente && q.id == pid)
         {
             self.show_post(idx);
         } else {
             self.suelto = Some(p);
             self.show_post(0);
+        }
+        // `eh_abrir` limpia el salto: se anota justo después para que el
+        // primer bloque se abra en la página pedida.
+        if let Some(pag) = pagina
+            && self.eh_clave == Some(pid)
+        {
+            self.eh_salto = Some(pag);
+            #[cfg(target_os = "android")]
+            if self.tira_activa() {
+                self.movil.tira_salto = Some(pag);
+                self.movil.tira_pin = None;
+            }
         }
     }
 
@@ -1677,8 +1690,18 @@ impl FemApp {
         let error = v.error.clone();
         let accent = self.accent;
         let pantalla = ctx.content_rect();
+        // Si ya se empezó a leer, se ofrece continuar por esa página
+        // (sin pasarse del total conocido de la galería).
+        let progreso = self
+            .progreso_eh(post.id)
+            .map(|p| match &meta {
+                Some(m) if m.paginas > 0 => p.min(m.paginas - 1),
+                _ => p,
+            })
+            .filter(|&n| n > 0);
         let mut cerrar = false;
-        let mut abrir = false;
+        let mut abrir_en: Option<usize> = None;
+        let mut abrir_inicio = false;
         let mut reintentar = false;
         let mut buscar: Option<String> = None;
 
@@ -1980,7 +2003,40 @@ impl FemApp {
                 {
                     reintentar = true;
                 }
-                if ui
+                if let Some(pag) = progreso {
+                    if ui
+                        .add_sized(
+                            Vec2::new(ancho, 46.0),
+                            egui::Button::new(
+                                RichText::new(format!("continuar en pág. {}", pag + 1))
+                                    .size(16.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(18, 17, 24)),
+                            )
+                            .fill(accent)
+                            .corner_radius(13.0),
+                        )
+                        .clicked()
+                    {
+                        abrir_en = Some(pag);
+                    }
+                    if ui
+                        .add_sized(
+                            Vec2::new(ancho, 40.0),
+                            egui::Button::new(
+                                RichText::new("desde el principio")
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(224, 222, 238)),
+                            )
+                            .fill(Color32::from_rgb(34, 32, 48))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(70, 68, 90)))
+                            .corner_radius(12.0),
+                        )
+                        .clicked()
+                    {
+                        abrir_inicio = true;
+                    }
+                } else if ui
                     .add_sized(
                         Vec2::new(ancho, 46.0),
                         egui::Button::new(
@@ -1994,7 +2050,7 @@ impl FemApp {
                     )
                     .clicked()
                 {
-                    abrir = true;
+                    abrir_inicio = true;
                 }
             });
 
@@ -2008,8 +2064,10 @@ impl FemApp {
         if cerrar {
             self.eh_vista = None;
         }
-        if abrir {
-            self.abrir_eh_ahora(post);
+        if let Some(pag) = abrir_en {
+            self.abrir_eh_ahora(post, Some(pag));
+        } else if abrir_inicio {
+            self.abrir_eh_ahora(post, None);
         }
     }
 
@@ -2036,11 +2094,10 @@ impl FemApp {
         #[cfg(target_os = "android")]
         {
             self.tira_gen = self.tira_gen.wrapping_add(1);
-            // Al reabrir una galería se retoma por la última página vista.
-            if let Some(&u) = self.eh_ultima.get(&p.id) {
-                self.movil.tira_salto = Some(u);
-                self.movil.tira_pin = None;
-            }
+            // El salto inicial lo decide quien abre (continuar leyendo o la
+            // vista previa); aquí se parte limpio.
+            self.movil.tira_salto = None;
+            self.movil.tira_pin = None;
         }
         self.eh_url = p.view.clone();
         self.full = None;
@@ -2410,13 +2467,13 @@ impl FemApp {
         });
     }
 
-    /// Flecha derecha dentro de una galería: siguiente página; al acabar,
-    /// la siguiente galería de la cuadrícula.
+    /// Flecha derecha dentro de una galería: siguiente página; al acabar
+    /// se queda en la última (no salta a otra galería).
     fn eh_pag_sig(&mut self) {
-        if self.eh_idx + 1 < self.eh_urls.len() {
+        if let Some(next) = pagina_vecina(self.eh_idx, self.eh_urls.len(), 1) {
             // Se puede avanzar aunque la página anterior siga cargando:
             // las peticiones en vuelo se guardan en caché al llegar.
-            self.eh_idx += 1;
+            self.eh_idx = next;
             self.cargar_pagina_eh();
         } else if self.eh_mas {
             // Faltan páginas: se pide el bloque (si no viene ya) y se
@@ -2439,35 +2496,35 @@ impl FemApp {
                 });
             }
         } else {
-            // Fin de la galería: la siguiente tarjeta.
+            // Fin de la galería: se queda en la última página. (En los
+            // boorus, que son imágenes sueltas, sí se salta a la siguiente.)
             if let Some(id) = self.eh_clave {
                 self.eh_ultima.insert(id, self.eh_idx);
             }
-            self.eh_clave = None;
-            self.step(1);
+            self.eh_pendiente = false;
+            self.status = "última página de la galería".into();
         }
     }
 
     /// Flecha izquierda dentro de una galería: página anterior; al llegar
-    /// al principio, la galería anterior de la cuadrícula.
+    /// al principio se queda en la primera (no salta a otra galería).
     fn eh_pag_ant(&mut self) {
-        if self.eh_idx > 0 {
+        if let Some(prev) = pagina_vecina(self.eh_idx, self.eh_urls.len(), -1) {
             // La página anterior casi siempre está en caché: cambiar de
             // página mientras carga otra ya no bloquea el gesto.
-            self.eh_idx -= 1;
+            self.eh_idx = prev;
             self.cargar_pagina_eh();
         } else {
             if let Some(id) = self.eh_clave {
                 self.eh_ultima.insert(id, self.eh_idx);
             }
-            self.eh_clave = None;
-            self.step(-1);
+            self.status = "primera página de la galería".into();
         }
     }
 
     fn step(&mut self, delta: i32) {
-        // En una galería de E-Hentai las flechas recorren PÁGINAS; solo
-        // al pasar de los límites se salta a la siguiente/anterior.
+        // En una galería de E-Hentai las flechas recorren PÁGINAS y se
+        // quedan en la primera/última (no saltan a otra galería).
         if self.eh_clave.is_some() {
             if delta > 0 {
                 self.eh_pag_sig();
@@ -3220,113 +3277,13 @@ impl FemApp {
 
     // ---------- barra de favoritas ----------
 
-    /// Barra propia de la pestaña Favoritas: colecciones y pase de diapositivas.
+    /// Barra propia de la pestaña Favoritas: contador y pase de diapositivas.
     fn fav_toolbar(&mut self, ui: &mut egui::Ui) {
-        let nombres: Vec<String> = self
-            .store
-            .colecciones
-            .iter()
-            .map(|c| c.nombre.clone())
-            .collect();
         let n = self.store.favoritas.len();
-        let vis: Option<(Source, u64)> = self
-            .view_idx
-            .and_then(|i| self.fav_posts.get(i))
-            .map(|p| (p.fuente, p.id));
         ui.horizontal_wrapped(|ui| {
             ui.add_space(6.0);
             ui.label(RichText::new(format!("♥ {n}")).color(self.accent).strong());
 
-            // Ver solo una colección.
-            ui.label("ver:");
-            let mut cambiar = false;
-            let c = egui::ComboBox::from_id_salt("col-ver")
-                .selected_text(
-                    self.coleccion_activa
-                        .clone()
-                        .unwrap_or_else(|| "todas".into()),
-                )
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(&mut self.coleccion_activa, None, "todas")
-                        .clicked()
-                    {
-                        cambiar = true;
-                    }
-                    for nombre in &nombres {
-                        if ui
-                            .selectable_value(
-                                &mut self.coleccion_activa,
-                                Some(nombre.clone()),
-                                nombre,
-                            )
-                            .clicked()
-                        {
-                            cambiar = true;
-                        }
-                    }
-                });
-            if cambiar || c.response.changed() {
-                self.rebuild_fav_posts();
-                self.focus = 0;
-            }
-
-            // Crear colección.
-            let te = ui.add(
-                egui::TextEdit::singleline(&mut self.nueva_colec)
-                    .hint_text("nueva colección…")
-                    .desired_width(150.0),
-            );
-            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if (ui.button("crear").clicked() || enter) && !self.nueva_colec.trim().is_empty() {
-                if self.store.add_coleccion(&self.nueva_colec) {
-                    self.status = format!("colección «{}» creada", self.nueva_colec.trim());
-                } else {
-                    self.status = "esa colección ya existe (o está vacía)".into();
-                }
-                self.nueva_colec.clear();
-            }
-            if let Some(nombre) = self.coleccion_activa.clone()
-                && ui.small_button("borrar colección").clicked()
-            {
-                self.store.remove_coleccion(&nombre);
-                self.coleccion_activa = None;
-                self.rebuild_fav_posts();
-                self.status = format!("colección «{nombre}» borrada");
-            }
-
-            // Añadir/quitar la imagen visible de una colección.
-            if let Some((fuente, id)) = vis {
-                ui.separator();
-                ui.label("esta imagen →");
-                let mut pick: Option<String> = None;
-                let _ = egui::ComboBox::from_id_salt("col-add")
-                    .selected_text("elegir…")
-                    .show_ui(ui, |ui| {
-                        for nombre in &nombres {
-                            if ui.button(nombre).clicked() {
-                                pick = Some(nombre.clone());
-                                ui.close();
-                            }
-                        }
-                        if nombres.is_empty() {
-                            ui.label("crea una primero ↑");
-                        }
-                    });
-                if let Some(nombre) = pick {
-                    let dentro = self.store.toggle_en_coleccion(&nombre, fuente, id);
-                    self.status = if dentro {
-                        format!("guardada en «{nombre}»")
-                    } else {
-                        format!("quitada de «{nombre}»")
-                    };
-                    if self.coleccion_activa.as_deref() == Some(nombre.as_str()) {
-                        self.rebuild_fav_posts();
-                    }
-                }
-            }
-
-            // Pase de diapositivas.
             ui.separator();
             if self.slide_next.is_some() {
                 if ui.button("⏹ parar pase").clicked() {
@@ -5225,6 +5182,30 @@ mod tests {
         // Galería de una página (o recién abierta): nada, sin panic.
         assert_eq!(paginas_a_precargar(0, 1), Vec::<usize>::new());
         assert_eq!(paginas_a_precargar(0, 0), Vec::<usize>::new());
+    }
+
+    /// En una galería E-Hentai las flechas no salen de sus páginas: al
+    /// llegar al final o al principio se quedan donde están.
+    #[test]
+    fn galeria_no_sale_por_los_extremos() {
+        let n = 20;
+        let mut idx = 0;
+        // 25 intentos de avanzar: se queda en la última (índice 19).
+        for _ in 0..25 {
+            if let Some(next) = pagina_vecina(idx, n, 1) {
+                idx = next;
+            }
+        }
+        assert_eq!(idx, 19);
+        // 25 intentos de retroceder: se queda en la primera (índice 0).
+        for _ in 0..25 {
+            if let Some(prev) = pagina_vecina(idx, n, -1) {
+                idx = prev;
+            }
+        }
+        assert_eq!(idx, 0);
+        assert_eq!(pagina_vecina(0, 0, 1), None);
+        assert_eq!(pagina_vecina(0, 0, -1), None);
     }
 
     /// La caché solo retiene la ventana de la visible: la anterior (para

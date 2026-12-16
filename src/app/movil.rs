@@ -44,7 +44,6 @@ pub enum Sec {
     Feed,
     Buscar,
     Favoritas,
-    Colecciones,
     Perfil,
 }
 
@@ -54,7 +53,6 @@ impl Sec {
             Sec::Feed => "🏠",
             Sec::Buscar => "🔍",
             Sec::Favoritas => "⭐",
-            Sec::Colecciones => "📚",
             Sec::Perfil => "⚙",
         }
     }
@@ -63,7 +61,6 @@ impl Sec {
             Sec::Feed => "Feed",
             Sec::Buscar => "Buscar",
             Sec::Favoritas => "Favoritas",
-            Sec::Colecciones => "Colecciones",
             Sec::Perfil => "Perfil",
         }
     }
@@ -74,12 +71,8 @@ pub struct Movil {
     pub sec: Sec,
     /// Barras visibles en el visor (modo cine cuando es false).
     pub barras: bool,
-    /// Colección abierta dentro de su sección.
-    pub coleccion: Option<String>,
     /// Filtros desplegados en Buscar.
     pub filtros: bool,
-    /// Borrador de nueva colección.
-    pub nueva_colec: String,
     /// Borrador de nuevos gustos/artistas.
     pub nuevo_tag: String,
     /// Posición del último toque para distinguir swipe de tap.
@@ -101,10 +94,6 @@ pub struct Movil {
     pub grid_gen: u64,
     /// Origen del dedo para el gesto de «atrás» desde el borde.
     pub edge_origen: Option<Pos2>,
-    /// Tarjeta cuyas colecciones se están eligiendo (sub-hoja).
-    pub hoja_colec: Option<usize>,
-    /// Borrador de colección dentro de la sub-hoja.
-    pub nueva_colec_hoja: String,
     /// Página a la que hay que saltar al abrir la tira (continuar leyendo).
     pub tira_salto: Option<usize>,
     /// Hasta cuándo se reaplica ese salto: mientras las imágenes de
@@ -124,9 +113,7 @@ impl Default for Movil {
         Self {
             sec: Sec::Feed,
             barras: true,
-            coleccion: None,
             filtros: false,
-            nueva_colec: String::new(),
             nuevo_tag: String::new(),
             swipe_origen: None,
             swipe_dx: 0.0,
@@ -137,8 +124,6 @@ impl Default for Movil {
             ajuste: None,
             grid_gen: 0,
             edge_origen: None,
-            hoja_colec: None,
-            nueva_colec_hoja: String::new(),
             tira_salto: None,
             tira_pin: None,
             cache_bytes: None,
@@ -489,7 +474,6 @@ impl FemApp {
                 Sec::Feed => self.movil_grid(ui, Modo::Feed),
                 Sec::Buscar => self.movil_buscar(ui),
                 Sec::Favoritas => self.movil_favoritas(ui),
-                Sec::Colecciones => self.movil_colecciones(ui),
                 Sec::Perfil => self.movil_perfil(ui),
             },
         );
@@ -515,7 +499,7 @@ impl FemApp {
             .inner_margin(egui::Margin::symmetric(4, 4))
             .show(ui, |ui| {
                 let base = ui.max_rect();
-                let w = (base.width() - 8.0) / 5.0;
+                let w = (base.width() - 8.0) / 4.0;
                 let alto = NAV_H - 10.0;
                 // Píldora que se desliza al cambiar de sección en vez de
                 // saltar de golpe.
@@ -523,8 +507,7 @@ impl FemApp {
                     Sec::Feed => 0.0,
                     Sec::Buscar => 1.0,
                     Sec::Favoritas => 2.0,
-                    Sec::Colecciones => 3.0,
-                    Sec::Perfil => 4.0,
+                    Sec::Perfil => 3.0,
                 } * w;
                 let x = ui.ctx().animate_value_with_time(
                     egui::Id::unique("fh_nav_pill"),
@@ -540,13 +523,7 @@ impl FemApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     let actual = self.movil.sec;
-                    for sec in [
-                        Sec::Feed,
-                        Sec::Buscar,
-                        Sec::Favoritas,
-                        Sec::Colecciones,
-                        Sec::Perfil,
-                    ] {
+                    for sec in [Sec::Feed, Sec::Buscar, Sec::Favoritas, Sec::Perfil] {
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::new(w, alto), Sense::click());
                         let activo = sec == actual;
@@ -593,15 +570,8 @@ impl FemApp {
                 }
             }
             Sec::Favoritas => {
-                self.movil.coleccion = None;
-                self.coleccion_activa = None;
                 self.rebuild_fav_posts();
                 self.set_tab(Tab::Favoritas);
-            }
-            Sec::Colecciones => {
-                if self.tab != Tab::Favoritas {
-                    self.set_tab(Tab::Favoritas);
-                }
             }
             Sec::Perfil => {
                 if self.tab != Tab::Perfil {
@@ -617,11 +587,6 @@ impl FemApp {
         if self.eh_vista.take().is_some() {
             return;
         }
-        if let Some(idx) = self.movil.hoja_colec.take() {
-            // De la lista de colecciones se vuelve a la hoja de opciones.
-            self.movil.hoja = Some(idx);
-            return;
-        }
         if self.movil.hoja.take().is_some() {
             return;
         }
@@ -630,12 +595,6 @@ impl FemApp {
         }
         if self.view_idx.is_some() {
             self.close_viewer();
-            return;
-        }
-        if self.movil.coleccion.take().is_some() {
-            self.coleccion_activa = None;
-            self.rebuild_fav_posts();
-            self.ensure_fav_thumbs();
             return;
         }
         if self.movil.sec != Sec::Feed {
@@ -840,9 +799,7 @@ impl FemApp {
             self.movil_abrir_id(fuente, id);
         }
         // La hoja se repinta cada fotograma mientras esté abierta.
-        if let Some(i) = self.movil.hoja_colec {
-            self.movil_hoja_colec(i);
-        } else if let Some(i) = self.movil.hoja {
+        if let Some(i) = self.movil.hoja {
             self.movil_hoja(i);
         }
     }
@@ -1123,7 +1080,7 @@ impl FemApp {
     }
 
     // ------------------------------------------------------------------
-    // Favoritas y colecciones
+    // Favoritas
     // ------------------------------------------------------------------
 
     fn movil_favoritas(&mut self, ui: &mut egui::Ui) {
@@ -1142,109 +1099,6 @@ impl FemApp {
         });
         ui.add_space(6.0);
         self.movil_grid(ui, Modo::Favoritas);
-    }
-
-    fn movil_colecciones(&mut self, ui: &mut egui::Ui) {
-        let accent = self.accent;
-        // Dentro de una colección: su cuadrícula + volver.
-        if let Some(nombre) = self.movil.coleccion.clone() {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_sized(Vec2::new(96.0, 40.0), super::btn("‹ volver"))
-                    .clicked()
-                {
-                    self.movil.coleccion = None;
-                    self.coleccion_activa = None;
-                    self.rebuild_fav_posts();
-                    self.ensure_fav_thumbs();
-                }
-                ui.label(RichText::new(nombre).size(19.0).strong().color(accent));
-            });
-            self.movil_grid(ui, Modo::Favoritas);
-            return;
-        }
-
-        ui.add_space(8.0);
-        ui.label(RichText::new("colecciones").size(20.0).strong());
-        ui.add_space(6.0);
-
-        let colecciones = self.store.colecciones.clone();
-        if colecciones.is_empty() {
-            ui.label(RichText::new("aún no hay colecciones").weak());
-        }
-        let mut abrir: Option<String> = None;
-        let mut borrar: Option<String> = None;
-        for c in colecciones {
-            egui::Frame::new()
-                .fill(card_bg())
-                .inner_margin(egui::Margin::symmetric(14, 12))
-                .corner_radius(14.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let n = c.items.len();
-                        let etiqueta = format!(
-                            "📚  {}   ({n} {})",
-                            c.nombre,
-                            if n == 1 { "elemento" } else { "elementos" }
-                        );
-                        if ui
-                            .add_sized(
-                                Vec2::new(ui.available_width() - 56.0, TOQUE),
-                                egui::Button::new(RichText::new(etiqueta).size(16.0))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                            )
-                            .clicked()
-                        {
-                            abrir = Some(c.nombre.clone());
-                        }
-                        if ui
-                            .add_sized(
-                                Vec2::new(44.0, TOQUE),
-                                egui::Button::new(RichText::new("×").size(18.0)),
-                            )
-                            .clicked()
-                        {
-                            borrar = Some(c.nombre.clone());
-                        }
-                    });
-                });
-            ui.add_space(6.0);
-        }
-        if let Some(n) = abrir {
-            self.movil.coleccion = Some(n.clone());
-            self.coleccion_activa = Some(n);
-            self.rebuild_fav_posts();
-            self.ensure_fav_thumbs();
-        }
-        if let Some(n) = borrar {
-            self.store.remove_coleccion(&n);
-            self.status = format!("colección «{n}» eliminada");
-        }
-
-        ui.add_space(14.0);
-        ui.label(RichText::new("nueva colección").size(14.0).weak());
-        ui.horizontal(|ui| {
-            let edit = ui.add_sized(
-                Vec2::new(ui.available_width() - 96.0, 44.0),
-                egui::TextEdit::singleline(&mut self.movil.nueva_colec).hint_text("nombre…"),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if ui
-                .add_sized(Vec2::new(86.0, 44.0), super::btn("crear"))
-                .clicked()
-                || enter
-            {
-                let nombre = self.movil.nueva_colec.trim().to_string();
-                if self.store.add_coleccion(&nombre) {
-                    self.movil.nueva_colec.clear();
-                    self.status = format!("colección «{nombre}» creada");
-                } else if !nombre.is_empty() {
-                    self.status = "esa colección ya existe".into();
-                }
-            }
-        });
     }
 
     // ------------------------------------------------------------------
@@ -2473,7 +2327,6 @@ impl FemApp {
         let mut guardar = false;
         let mut fav = false;
         let mut cerrar = false;
-        let mut colec = false;
         let es_fav = self.store.find_favorita(p.fuente, p.id).is_some();
         // En una galería, «guardar» baja la última página leída (o la
         // portada si aún no se abrió): el botón lo dice para no confundir.
@@ -2557,18 +2410,6 @@ impl FemApp {
                     guardar = true;
                 }
                 if ui
-                    .add_sized(
-                        Vec2::new(ui.available_width(), TOQUE),
-                        super::btn(&format!(
-                            "📚 colecciones ({})",
-                            self.store.colecciones.len()
-                        )),
-                    )
-                    .clicked()
-                {
-                    colec = true;
-                }
-                if ui
                     .add_sized(Vec2::new(ui.available_width(), TOQUE), super::btn("cerrar"))
                     .clicked()
                 {
@@ -2596,226 +2437,8 @@ impl FemApp {
             self.movil.hoja = None;
             self.save_post(idx);
         }
-        if colec {
-            self.movil.hoja = None;
-            self.movil.hoja_colec = Some(idx);
-        }
         if cerrar {
             self.movil.hoja = None;
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Sub-hoja: colecciones de una tarjeta
-    // ------------------------------------------------------------------
-
-    /// Desde la hoja del toque largo: en qué colecciones está esta imagen.
-    fn movil_hoja_colec(&mut self, idx: usize) {
-        let Some(p) = self.active_list().get(idx).cloned() else {
-            self.movil.hoja_colec = None;
-            return;
-        };
-        let ctx = self.ctx.clone();
-        let pantalla = ctx.content_rect();
-        let accent = self.accent;
-        let mut volver = false;
-        let mut cerrar = false;
-        let mut alternar: Option<String> = None;
-        let mut crear = false;
-        let lista: Vec<(String, bool, usize)> = self
-            .store
-            .colecciones
-            .iter()
-            .map(|c| {
-                (
-                    c.nombre.clone(),
-                    c.items.contains(&(p.fuente, p.id)),
-                    c.items.len(),
-                )
-            })
-            .collect();
-
-        let fondo = egui::Area::new(Id::unique("fh_hoja_colec_fondo"))
-            .order(egui::Order::Middle)
-            .fixed_pos(pantalla.left_top())
-            .constrain(false)
-            .show(&ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
-                resp.clicked()
-            });
-
-        let ancla = if ctx.egui_wants_keyboard_input() {
-            (Align2::CENTER_TOP, Vec2::new(0.0, 20.0))
-        } else {
-            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -NAV_H - 8.0))
-        };
-        let win = egui::Window::new("colecciones")
-            .id(Id::unique("fh_hoja_colec"))
-            .anchor(ancla.0, ancla.1)
-            .order(egui::Order::Foreground)
-            .resizable(false)
-            .collapsible(false)
-            .title_bar(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(28, 27, 38))
-                    .corner_radius(22.0)
-                    .inner_margin(egui::Margin::same(14)),
-            )
-            .show(&ctx, |ui| {
-                ui.set_width(310.0);
-                asa(ui);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("📚  #{}", p.id)).size(16.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("×").size(22.0))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                            )
-                            .clicked()
-                        {
-                            cerrar = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.label(RichText::new("toca para añadir o quitar").size(11.5).weak());
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("fh_hoja_colec_lista")
-                    .max_height(280.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if lista.is_empty() {
-                            ui.label(
-                                RichText::new("aún no hay colecciones; crea una abajo")
-                                    .size(12.5)
-                                    .weak(),
-                            );
-                        }
-                        for (nombre, dentro, total) in &lista {
-                            let marca = if *dentro { "✅" } else { "▫" };
-                            let etiqueta = format!("{marca}  {nombre}   ({total})");
-                            if ui
-                                .add_sized(
-                                    Vec2::new(ui.available_width(), TOQUE),
-                                    egui::Button::new(RichText::new(etiqueta).size(15.0).color(
-                                        if *dentro {
-                                            accent
-                                        } else {
-                                            Color32::from_rgb(225, 222, 238)
-                                        },
-                                    ))
-                                    .fill(if *dentro {
-                                        accent.gamma_multiply(0.14)
-                                    } else {
-                                        Color32::from_rgb(36, 34, 47)
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        if *dentro {
-                                            accent.gamma_multiply(0.6)
-                                        } else {
-                                            Color32::from_rgb(56, 54, 68)
-                                        },
-                                    ))
-                                    .corner_radius(12.0),
-                                )
-                                .clicked()
-                            {
-                                alternar = Some(nombre.clone());
-                            }
-                            ui.add_space(5.0);
-                        }
-                    });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let edit = ui.add_sized(
-                        Vec2::new(ui.available_width() - 84.0, 42.0),
-                        egui::TextEdit::singleline(&mut self.movil.nueva_colec_hoja)
-                            .hint_text("nueva colección…"),
-                    );
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui
-                        .add_sized(Vec2::new(76.0, 42.0), super::btn("crear"))
-                        .clicked()
-                        || enter
-                    {
-                        crear = true;
-                    }
-                });
-                ui.add_space(8.0);
-                if ui
-                    .add_sized(
-                        Vec2::new(ui.available_width(), 42.0),
-                        super::btn("‹ volver"),
-                    )
-                    .clicked()
-                {
-                    volver = true;
-                }
-            });
-
-        let caja = win.map(|w| w.response.rect);
-        let fuera = caja
-            .is_none_or(|r| ctx.input(|i| i.pointer.interact_pos().is_none_or(|p| !r.contains(p))));
-        if fondo.inner && fuera {
-            cerrar = true;
-        }
-
-        if let Some(nombre) = alternar {
-            let dentro = self.store.toggle_en_coleccion(&nombre, p.fuente, p.id);
-            if dentro {
-                // Una colección es una carpeta de favoritas: si aún no lo
-                // era, la imagen pasa a favoritas al entrar en ella.
-                self.favoritear(&p);
-            }
-            self.status = if dentro {
-                format!("añadida a «{nombre}»")
-            } else {
-                format!("quitada de «{nombre}»")
-            };
-            if self.movil.coleccion.as_deref() == Some(nombre.as_str()) {
-                self.rebuild_fav_posts();
-                self.ensure_fav_thumbs();
-            }
-        }
-        if crear {
-            let nombre = self.movil.nueva_colec_hoja.trim().to_string();
-            if !nombre.is_empty() {
-                let nueva = self.store.add_coleccion(&nombre);
-                let existe = self.store.colecciones.iter().any(|c| c.nombre == nombre);
-                if existe && !self.store.en_coleccion(&nombre, p.fuente, p.id) {
-                    self.store.toggle_en_coleccion(&nombre, p.fuente, p.id);
-                    self.favoritear(&p);
-                    self.status = if nueva {
-                        format!("colección «{nombre}» creada con esta imagen")
-                    } else {
-                        format!("añadida a «{nombre}»")
-                    };
-                } else if nueva {
-                    if !self.store.en_coleccion(&nombre, p.fuente, p.id) {
-                        self.store.toggle_en_coleccion(&nombre, p.fuente, p.id);
-                        self.favoritear(&p);
-                    }
-                    self.status = format!("colección «{nombre}» creada");
-                } else {
-                    self.status = format!("ya está en «{nombre}»");
-                }
-                self.movil.nueva_colec_hoja.clear();
-            }
-        }
-        if volver {
-            self.movil.hoja_colec = None;
-            self.movil.hoja = Some(idx);
-            return;
-        }
-        if cerrar {
-            self.movil.hoja_colec = None;
         }
     }
 
