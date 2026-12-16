@@ -94,15 +94,8 @@ pub struct Movil {
     pub grid_gen: u64,
     /// Origen del dedo para el gesto de «atrás» desde el borde.
     pub edge_origen: Option<Pos2>,
-    /// Página a la que hay que saltar al abrir la tira (continuar leyendo).
-    pub tira_salto: Option<usize>,
-    /// Hasta cuándo se reaplica ese salto: mientras las imágenes de
-    /// alrededor llegan y cambian de alto, el destino se queda fijo.
-    pub tira_pin: Option<Instant>,
     /// Tamaño de la caché leído al abrir «datos» (bytes).
     pub cache_bytes: Option<u64>,
-    /// Firma de las galerías de «seguir leyendo» ya pedidas (miniaturas).
-    pub progreso_firma: String,
     /// Último aviso mostrado y cuándo apareció (para que se desvanezca).
     pub status_visto: String,
     pub status_t0: Option<std::time::Instant>,
@@ -124,10 +117,7 @@ impl Default for Movil {
             ajuste: None,
             grid_gen: 0,
             edge_origen: None,
-            tira_salto: None,
-            tira_pin: None,
             cache_bytes: None,
-            progreso_firma: String::new(),
             status_visto: String::new(),
             status_t0: None,
         }
@@ -939,7 +929,7 @@ impl FemApp {
 
         if let Some(l) = olvidar {
             self.store.olvidar_lectura(l.fuente, l.id);
-            self.movil.progreso_firma.clear();
+            self.progreso_firma.clear();
             return false;
         }
         if let Some(l) = abrir {
@@ -1932,7 +1922,7 @@ impl FemApp {
         // Salto a una página (barra de progreso o «continuar leyendo»):
         // se calcula la altura acumulada y se coloca el scroll ahí.
         let mut salto_pag: Option<usize> = None;
-        if let Some(pag) = self.movil.tira_salto
+        if let Some(pag) = self.tira_salto
             && pag < total
             && pag < self.eh_urls.len()
         {
@@ -1943,12 +1933,11 @@ impl FemApp {
             // sus altos cambian y el destino se desplazaría solo.
             let ahora = Instant::now();
             let hasta = *self
-                .movil
                 .tira_pin
                 .get_or_insert_with(|| ahora + Duration::from_millis(1400));
             if ahora >= hasta {
-                self.movil.tira_salto = None;
-                self.movil.tira_pin = None;
+                self.tira_salto = None;
+                self.tira_pin = None;
             }
         }
 

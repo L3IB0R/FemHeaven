@@ -454,14 +454,33 @@ pub struct FemApp {
     eh_vista: Option<EhVista>,
     /// Contador de aperturas de galería para la tira: cada apertura usa
     /// un `id_salt` nuevo, así el scroll no hereda la posición vieja.
-    #[cfg(target_os = "android")]
     tira_gen: u32,
+    /// Página a la que hay que saltar al abrir la tira (continuar leyendo).
+    tira_salto: Option<usize>,
+    /// Hasta cuándo se reaplica ese salto: mientras las imágenes de
+    /// alrededor llegan y cambian de alto, el destino se queda fijo.
+    tira_pin: Option<Instant>,
+    /// Firma de las galerías de «seguir leyendo» ya pedidas (miniaturas).
+    progreso_firma: String,
     /// Nombres ya guardados en la Galería del teléfono (Android). Se
     /// carga una vez por tanda para reanudar sin duplicar archivos.
     #[cfg(target_os = "android")]
     guardadas_android: Option<HashSet<String>>,
     /// Último estado de foco visto (traza FH_DEBUG).
     foco_antes: Option<bool>,
+    /// Utilidad de desarrollo: si `FH_SHOT` trae una ruta, se guarda una
+    /// captura del viewport a los `FH_SHOT_DELAY` ms (por defecto 2500) y,
+    /// con `FH_SHOT_QUIT`, la app se cierra después. Solo escritorio.
+    #[cfg(not(target_os = "android"))]
+    shot_path: Option<String>,
+    #[cfg(not(target_os = "android"))]
+    shot_delay_ms: u64,
+    #[cfg(not(target_os = "android"))]
+    shot_t0: Instant,
+    #[cfg(not(target_os = "android"))]
+    shot_pedido: bool,
+    #[cfg(not(target_os = "android"))]
+    shot_espera: Option<Instant>,
     /// Reproductor interno: el vídeo se ve DENTRO de la app.
     video: Option<crate::video::Reproductor>,
     /// Menú «⋯» del visor (solo para vídeos).
@@ -634,11 +653,26 @@ impl FemApp {
             eh_guardar: None,
             eh_ultima: HashMap::new(),
             eh_vista: None,
-            #[cfg(target_os = "android")]
             tira_gen: 0,
+            tira_salto: None,
+            tira_pin: None,
+            progreso_firma: String::new(),
             #[cfg(target_os = "android")]
             guardadas_android: None,
             foco_antes: None,
+            #[cfg(not(target_os = "android"))]
+            shot_path: std::env::var("FH_SHOT").ok().filter(|p| !p.is_empty()),
+            #[cfg(not(target_os = "android"))]
+            shot_delay_ms: std::env::var("FH_SHOT_DELAY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2500),
+            #[cfg(not(target_os = "android"))]
+            shot_t0: Instant::now(),
+            #[cfg(not(target_os = "android"))]
+            shot_pedido: false,
+            #[cfg(not(target_os = "android"))]
+            shot_espera: None,
             video: None,
             menu_video: false,
             fullscreen: false,
@@ -659,6 +693,50 @@ impl FemApp {
         app.ensure_fav_thumbs();
         app.start_search(0);
         app
+    }
+
+    /// Captura opcional del viewport para pruebas y documentación.
+    #[cfg(not(target_os = "android"))]
+    fn maybe_shot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.shot_path.clone() else {
+            return;
+        };
+        if self.shot_pedido {
+            if self.shot_espera.is_some_and(|t| Instant::now() < t) {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if (self.shot_t0.elapsed().as_millis() as u64) < self.shot_delay_ms {
+            ctx.request_repaint();
+            return;
+        }
+        self.shot_pedido = true;
+        self.shot_espera = Some(Instant::now() + Duration::from_secs(2));
+        if std::env::var_os("FH_DEBUG").is_some() {
+            eprintln!("[fh] pidiendo captura para {path}");
+        }
+        let ctx2 = ctx.clone();
+        let quit = std::env::var_os("FH_SHOT_QUIT").is_some();
+        ctx.request_screenshot(move |img| {
+            let [w, h] = img.size;
+            let mut bytes = Vec::with_capacity(w * h * 4);
+            for p in &img.pixels {
+                bytes.extend_from_slice(&p.to_array());
+            }
+            match image::save_buffer(&path, &bytes, w as u32, h as u32, image::ColorType::Rgba8) {
+                Ok(()) => {
+                    if std::env::var_os("FH_DEBUG").is_some() {
+                        eprintln!("[fh] captura guardada en {path}");
+                    }
+                }
+                Err(e) => eprintln!("[fh] captura falló: {e}"),
+            }
+            if quit {
+                ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        ctx.request_repaint();
     }
 
     // ---------- pestañas ----------
@@ -984,11 +1062,25 @@ impl FemApp {
                                 if destino < self.eh_urls.len() {
                                     self.eh_destino = None;
                                     self.eh_idx = destino;
-                                    #[cfg(target_os = "android")]
                                     if self.tira_activa() {
-                                        self.movil.tira_salto = Some(destino);
+                                        self.tira_salto = Some(destino);
+                                        self.tira_pin = None;
+                                        if let Some(url) = self.eh_urls.get(destino).cloned()
+                                            && !self.eh_cache.contains_key(&destino)
+                                            && self.eh_pidiendo.insert(destino)
+                                            && let Some(id) = self.eh_clave
+                                        {
+                                            let _ = self.tx_view.send(ViewJob::EhImagen {
+                                                gen_id: self.gen_id,
+                                                id,
+                                                idx: destino,
+                                                url,
+                                            });
+                                        }
+                                        self.guardar_progreso();
+                                    } else {
+                                        self.cargar_pagina_eh();
                                     }
-                                    self.cargar_pagina_eh();
                                 } else {
                                     // Todavía no: otro bloque más.
                                     self.eh_pedir_bloque();
@@ -1231,6 +1323,7 @@ impl FemApp {
             .map(|p| (p.fuente, p.id))
             .chain(self.fav_posts.iter().map(|p| (p.fuente, p.id)))
             .chain(self.feed_posts.iter().map(|p| (p.fuente, p.id)))
+            .chain(self.store.lecturas.iter().map(|l| (l.fuente, l.id)))
             .chain(self.full_id)
             .collect();
         self.thumbs.retain(|key, _| keep.contains(key));
@@ -1283,7 +1376,6 @@ impl FemApp {
 
     /// Miniaturas de las galerías de «seguir leyendo». Solo se piden cuando
     /// la firma (qué galerías hay) cambia, para no repintar en cada frame.
-    #[cfg(target_os = "android")]
     fn ensure_lecturas_thumbs(&mut self) {
         let firma: String = self
             .store
@@ -1291,10 +1383,10 @@ impl FemApp {
             .iter()
             .map(|l| format!("{}:{};", l.fuente.label(), l.id))
             .collect();
-        if firma == self.movil.progreso_firma {
+        if firma == self.progreso_firma {
             return;
         }
-        self.movil.progreso_firma = firma;
+        self.progreso_firma = firma;
         let pendientes: Vec<(Source, u64, String)> = self
             .store
             .lecturas
@@ -1326,13 +1418,15 @@ impl FemApp {
 
     /// «Seguir leyendo»: reabre la galería por la página en la que se dejó,
     /// como tarjeta suelta (no toca el feed ni las búsquedas).
-    #[cfg(target_os = "android")]
     fn abrir_lectura(&mut self, l: &data::Progreso) {
         let l = l.clone();
         let p = l.a_post();
-        self.movil.hoja = None;
-        self.movil.barras = true;
-        self.movil.tira_salto = None;
+        #[cfg(target_os = "android")]
+        {
+            self.movil.hoja = None;
+            self.movil.barras = true;
+        }
+        self.tira_salto = None;
         self.suelto = Some(p);
         self.show_post(0);
         if self.eh_clave == Some(l.id) {
@@ -1340,7 +1434,8 @@ impl FemApp {
             // el primer bloque se abra en la página correcta.
             self.eh_salto = Some(l.pagina);
             if self.tira_activa() {
-                self.movil.tira_salto = Some(l.pagina);
+                self.tira_salto = Some(l.pagina);
+                self.tira_pin = None;
             }
         }
     }
@@ -1366,7 +1461,8 @@ impl FemApp {
         };
         self.movil.hoja = None;
         self.movil.barras = true;
-        self.movil.tira_salto = None;
+        self.tira_salto = None;
+        self.tira_pin = None;
         self.suelto = Some(p);
         self.tags.clear();
         self.show_post(0);
@@ -1634,9 +1730,9 @@ impl FemApp {
         #[cfg(target_os = "android")]
         {
             self.movil.barras = true;
-            self.movil.tira_salto = None;
-            self.movil.tira_pin = None;
         }
+        self.tira_salto = None;
+        self.tira_pin = None;
         if let Some(idx) = self
             .active_list()
             .iter()
@@ -1653,10 +1749,9 @@ impl FemApp {
             && self.eh_clave == Some(pid)
         {
             self.eh_salto = Some(pag);
-            #[cfg(target_os = "android")]
             if self.tira_activa() {
-                self.movil.tira_salto = Some(pag);
-                self.movil.tira_pin = None;
+                self.tira_salto = Some(pag);
+                self.tira_pin = None;
             }
         }
     }
@@ -2091,14 +2186,11 @@ impl FemApp {
         self.eh_fallos.clear();
         self.eh_bloque_pidiendo = false;
         self.eh_clave = Some(p.id);
-        #[cfg(target_os = "android")]
-        {
-            self.tira_gen = self.tira_gen.wrapping_add(1);
-            // El salto inicial lo decide quien abre (continuar leyendo o la
-            // vista previa); aquí se parte limpio.
-            self.movil.tira_salto = None;
-            self.movil.tira_pin = None;
-        }
+        self.tira_gen = self.tira_gen.wrapping_add(1);
+        // El salto inicial lo decide quien abre (continuar leyendo o la
+        // vista previa); aquí se parte limpio.
+        self.tira_salto = None;
+        self.tira_pin = None;
         self.eh_url = p.view.clone();
         self.full = None;
         self.full_bytes = None;
@@ -2311,17 +2403,14 @@ impl FemApp {
         }
     }
 
-    /// En Android, con «Tira» elegida y una galería abierta, el visor
-    /// pinta las páginas seguidas en vertical en vez de una a una.
+    /// Con «Tira» elegida y una galería abierta, el visor pinta las
+    /// páginas seguidas en vertical en vez de una a una.
     fn tira_activa(&self) -> bool {
-        cfg!(target_os = "android")
-            && self.eh_clave.is_some()
-            && self.store.perfil.lectura == data::Lectura::Tira
+        self.eh_clave.is_some() && self.store.perfil.lectura == data::Lectura::Tira
     }
 
     /// Al entrar en la tira, la página que estaba en el visor pasa a la
     /// caché: así se pinta en su hueco sin volver a pedirla.
-    #[cfg(target_os = "android")]
     fn tira_entrar(&mut self) {
         if let (Some(v), Some(tex), Some(bytes)) = (
             self.eh_visible.take(),
@@ -2545,8 +2634,6 @@ impl FemApp {
     /// Salta a una página concreta de la galería (barra de progreso del
     /// visor y de la tira). Si aún no se conocen las URLs de esa página,
     /// se pide el siguiente bloque y el salto queda en espera.
-    #[cfg(target_os = "android")]
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn ir_a_pagina(&mut self, pag: usize) {
         let total = self.eh_total.unwrap_or(self.eh_urls.len()).max(1);
         let mut pag = pag.min(total - 1);
@@ -2562,8 +2649,8 @@ impl FemApp {
         }
         self.eh_idx = pag;
         if self.tira_activa() {
-            self.movil.tira_salto = Some(pag);
-            self.movil.tira_pin = None;
+            self.tira_salto = Some(pag);
+            self.tira_pin = None;
             if let Some(id) = self.eh_clave
                 && !self.eh_cache.contains_key(&pag)
                 && self.eh_pidiendo.insert(pag)
@@ -2584,7 +2671,6 @@ impl FemApp {
 
     /// Vuelve a pedir una página que había fallado (toque en el hueco de
     /// la tira o botón del visor).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn reintentar_pagina(&mut self, pag: usize) {
         self.eh_fallos.remove(&pag);
         let (Some(id), Some(url)) = (self.eh_clave, self.eh_urls.get(pag).cloned()) else {
@@ -3310,6 +3396,8 @@ impl FemApp {
                         .unwrap_or(false);
                     if is_vid {
                         "Espacio pausa · clic en la barra salta · ⋯ abrir fuera · ← → imagen · Esc vuelve"
+                    } else if self.tira_activa() {
+                        "rueda desplaza · ← → página · F favorita · S guardar · Esc vuelve"
                     } else {
                         "← → imagen · rueda zoom · F favorita · S guardar · Esc vuelve"
                     }
@@ -3325,7 +3413,162 @@ impl FemApp {
 
     // ---------- cuadrícula ----------
 
+    /// «Seguir leyendo» en el Feed de escritorio: mismas tarjetas que en
+    /// Android (miniatura, título, progreso, × para quitar). Devuelve true
+    /// si se abrió una galería.
+    fn lecturas_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.store.lecturas.is_empty() {
+            return false;
+        }
+        self.ensure_lecturas_thumbs();
+        let accent = self.accent;
+        let lecturas: Vec<data::Progreso> = self.store.lecturas.iter().take(12).cloned().collect();
+        let mut abrir: Option<data::Progreso> = None;
+        let mut olvidar: Option<data::Progreso> = None;
+
+        let dos_lineas = |t: &str| -> (String, String) {
+            let mut l1 = String::new();
+            let mut l2 = String::new();
+            for c in t.chars() {
+                if l1.chars().count() < 20 {
+                    l1.push(c);
+                } else if l2.chars().count() < 20 {
+                    l2.push(c);
+                } else {
+                    break;
+                }
+            }
+            (l1, l2)
+        };
+
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("⏵  seguir leyendo")
+                .size(13.0)
+                .strong()
+                .color(Color32::from_rgb(196, 192, 212)),
+        );
+        ui.add_space(5.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("fh_seguir")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    for l in &lecturas {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(132.0, 190.0), Sense::click());
+                        let p = ui.painter().with_clip_rect(rect);
+                        p.rect_filled(rect, 13.0, Color32::from_rgb(27, 26, 36));
+                        let img = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 118.0));
+                        match self.thumbs.get(&(l.fuente, l.id)) {
+                            Some(t) => {
+                                p.image(
+                                    t.handle.id(),
+                                    img,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            None => {
+                                let t = ui.ctx().input(|i| i.time) as f32;
+                                let pulso = 0.5 + 0.5 * (t * 2.2).sin();
+                                p.rect_filled(
+                                    img,
+                                    0.0,
+                                    Color32::from_rgb(33, 31, 44)
+                                        .gamma_multiply(0.35 + 0.5 * pulso),
+                                );
+                            }
+                        }
+                        p.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(rect.left(), rect.top() + 98.0),
+                                Pos2::new(rect.right(), rect.top() + 118.0),
+                            ),
+                            0.0,
+                            Color32::from_black_alpha(110),
+                        );
+                        let (l1, l2) = dos_lineas(&l.titulo);
+                        let color = Color32::from_rgb(232, 229, 242);
+                        p.text(
+                            Pos2::new(rect.left() + 8.0, rect.top() + 124.0),
+                            Align2::LEFT_TOP,
+                            &l1,
+                            FontId::proportional(11.5),
+                            color,
+                        );
+                        p.text(
+                            Pos2::new(rect.left() + 8.0, rect.top() + 138.0),
+                            Align2::LEFT_TOP,
+                            &l2,
+                            FontId::proportional(11.5),
+                            color,
+                        );
+                        let total = l.total.unwrap_or(0).max(l.pagina + 1);
+                        let frac = ((l.pagina + 1) as f32 / total as f32).clamp(0.0, 1.0);
+                        let linea = Rect::from_min_size(
+                            Pos2::new(rect.left() + 8.0, rect.bottom() - 22.0),
+                            Vec2::new(rect.width() - 16.0, 3.0),
+                        );
+                        p.rect_filled(linea, 2.0, Color32::from_rgb(52, 50, 66));
+                        p.rect_filled(
+                            Rect::from_min_size(linea.min, Vec2::new(linea.width() * frac, 3.0)),
+                            2.0,
+                            accent,
+                        );
+                        p.text(
+                            Pos2::new(rect.left() + 8.0, rect.bottom() - 15.0),
+                            Align2::LEFT_TOP,
+                            format!("pág {}/{}", l.pagina + 1, total),
+                            FontId::proportional(10.5),
+                            Color32::from_rgb(158, 154, 176),
+                        );
+                        if resp.hovered() {
+                            p.rect_stroke(rect, 13.0, Stroke::new(1.5, accent), StrokeKind::Inside);
+                        }
+                        let x = Rect::from_min_size(
+                            Pos2::new(rect.right() - 30.0, rect.top() + 2.0),
+                            Vec2::splat(28.0),
+                        );
+                        let bx =
+                            ui.interact(x, egui::Id::unique(("fh_seguir_x", l.id)), Sense::click());
+                        p.circle_filled(x.center(), 12.0, Color32::from_black_alpha(120));
+                        p.text(
+                            x.center(),
+                            Align2::CENTER_CENTER,
+                            "×",
+                            FontId::proportional(15.0),
+                            Color32::from_rgb(228, 224, 238),
+                        );
+                        if bx.clicked() {
+                            olvidar = Some(l.clone());
+                        } else if resp.clicked() {
+                            abrir = Some(l.clone());
+                        }
+                    }
+                });
+            });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        if let Some(l) = olvidar {
+            self.store.olvidar_lectura(l.fuente, l.id);
+            self.progreso_firma.clear();
+            return false;
+        }
+        if let Some(l) = abrir {
+            self.abrir_lectura(&l);
+            return true;
+        }
+        false
+    }
+
     fn draw_grid(&mut self, ui: &mut egui::Ui) {
+        if self.tab == Tab::Feed && self.lecturas_ui(ui) {
+            return;
+        }
         // Paginación con teclado (también con la cuadrícula vacía).
         let mut page_next = false;
         let mut page_prev = false;
@@ -3507,6 +3750,10 @@ impl FemApp {
         let area = ui.available_rect_before_wrap();
         ui.painter()
             .rect_filled(area, 0.0, Color32::from_rgb(6, 6, 9));
+        if self.tira_activa() {
+            self.draw_viewer_tira(ui, area, &p, idx);
+            return;
+        }
         let resp = ui.allocate_rect(area, Sense::click_and_drag());
 
         // imagen (o fotograma del vídeo, que se pinta igual)
@@ -3951,6 +4198,169 @@ impl FemApp {
         // Fotogramas en marcha: vuelve a pintar en cuanto llegue el siguiente.
         if self.video.as_ref().is_some_and(|v| v.playing) {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    /// Visor «tira» de escritorio: las páginas de la galería una debajo de
+    /// otra con scroll vertical continuo (igual que en el móvil).
+    fn draw_viewer_tira(&mut self, ui: &mut egui::Ui, area: Rect, p: &Post, idx: usize) {
+        self.tira_entrar();
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.close_viewer();
+            return;
+        }
+        if self.eh_urls.is_empty() {
+            let sp = Rect::from_center_size(area.center(), Vec2::splat(28.0));
+            ui.put(sp, egui::Spinner::new());
+            return;
+        }
+        let ancho = (area.width() - 32.0).clamp(120.0, 1100.0);
+        let total = self.eh_urls.len();
+        let aspecto = self
+            .eh_cache
+            .values()
+            .next()
+            .map(|c| c.tex.h as f32 / c.tex.w.max(1) as f32)
+            .unwrap_or(1.42)
+            .clamp(0.35, 4.0);
+        let cache: HashMap<usize, (egui::TextureId, usize, usize)> = self
+            .eh_cache
+            .iter()
+            .map(|(&i, c)| (i, (c.tex.handle.id(), c.tex.w, c.tex.h)))
+            .collect();
+        let alturas: Vec<f32> = (0..total)
+            .map(|i| match cache.get(&i) {
+                Some((_, w, h)) => (ancho * *h as f32 / (*w).max(1) as f32).max(40.0),
+                None => (ancho * aspecto).max(40.0),
+            })
+            .collect();
+        let alto_total: f32 = alturas.iter().sum::<f32>() + 4.0 * total.saturating_sub(1) as f32;
+
+        let mut salto_pag: Option<usize> = None;
+        if let Some(pag) = self.tira_salto
+            && pag < total
+            && pag < self.eh_urls.len()
+        {
+            salto_pag = Some(pag);
+            let ahora = Instant::now();
+            let hasta = *self
+                .tira_pin
+                .get_or_insert_with(|| ahora + Duration::from_millis(1400));
+            if ahora >= hasta {
+                self.tira_salto = None;
+                self.tira_pin = None;
+            }
+        }
+
+        let mut primero_visible = self.eh_idx;
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("tira", p.id, self.tira_gen))
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        if let Some(pag) = salto_pag {
+            let y: f32 = alturas[..pag].iter().map(|h| h + 4.0).sum();
+            scroll = scroll.vertical_scroll_offset(y);
+            primero_visible = pag;
+        }
+        scroll.show_viewport(ui, |ui, viewport| {
+            ui.set_height(alto_total);
+            let izquierda = ui.max_rect().left();
+            let base = ui.max_rect().top();
+            let x0 = izquierda + ((ui.max_rect().width() - ancho) * 0.5).max(0.0);
+            if let Some(pag) = salto_pag {
+                let y: f32 = alturas[..pag].iter().map(|h| h + 4.0).sum();
+                let rect =
+                    Rect::from_min_size(Pos2::new(x0, base + y), Vec2::new(ancho, alturas[pag]));
+                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+            }
+            let mut y = base;
+            let mut primero: Option<usize> = None;
+            for (i, h) in alturas.iter().enumerate() {
+                let local = y - base;
+                if local + h > viewport.min.y + 2.0 && local <= viewport.max.y + 8.0 {
+                    if primero.is_none() {
+                        primero = Some(i);
+                    }
+                    let rect = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(ancho, *h));
+                    let resp = ui.interact(
+                        rect,
+                        egui::Id::unique(("fh_tira_pag", p.id, i)),
+                        Sense::click(),
+                    );
+                    if resp.clicked() && self.eh_fallos.contains(&i) {
+                        self.reintentar_pagina(i);
+                    }
+                    match cache.get(&i) {
+                        Some((id, _, _)) => {
+                            ui.painter().image(
+                                *id,
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        None => {
+                            ui.painter()
+                                .rect_filled(rect, 6.0, Color32::from_rgb(17, 16, 23));
+                            let fallo = self.eh_fallos.contains(&i);
+                            let (txt, col) = if fallo {
+                                (
+                                    "no se pudo cargar — clic para reintentar",
+                                    Color32::from_rgb(221, 150, 158),
+                                )
+                            } else {
+                                ("cargando…", Color32::from_rgb(120, 118, 138))
+                            };
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                txt,
+                                FontId::proportional(14.0),
+                                col,
+                            );
+                        }
+                    }
+                }
+                y += h + 4.0;
+            }
+            if let Some(i) = primero {
+                primero_visible = i;
+            }
+        });
+
+        if self.eh_idx != primero_visible {
+            self.eh_idx = primero_visible;
+            self.guardar_progreso();
+            self.status = match self.eh_total {
+                Some(t) => format!("página {}/{t}", self.eh_idx + 1),
+                None => format!("página {}", self.eh_idx + 1),
+            };
+        }
+        if let Some(id) = self.eh_clave {
+            self.eh_ultima.insert(id, primero_visible);
+        }
+        self.eh_podar();
+        self.eh_precargar();
+
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(Key::ArrowRight)) && self.eh_idx + 1 < total {
+                self.ir_a_pagina(self.eh_idx + 1);
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowLeft)) && self.eh_idx > 0 {
+                self.ir_a_pagina(self.eh_idx - 1);
+            }
+            if ui.input(|i| i.key_pressed(Key::F)) {
+                self.toggle_fav(idx);
+            }
+            if ui.input(|i| i.key_pressed(Key::S)) {
+                self.save_post(idx);
+            }
+            if ui.input(|i| i.key_pressed(Key::D)) {
+                self.eh_bajar_toggle();
+            }
+        }
+        if self.full_loading || !self.eh_pidiendo.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
     }
 
@@ -4516,6 +4926,27 @@ impl FemApp {
                     card_frame(accent).show(ui, |ui| {
                         self.bloque_titulo(ui, "Tema y ajustes");
                         ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("modo del visor:");
+                    let c = egui::ComboBox::from_id_salt("pf-lectura")
+                        .selected_text(self.store.perfil.lectura.label())
+                        .show_ui(ui, |ui| {
+                            for l in data::Lectura::ALL {
+                                ui.selectable_value(
+                                    &mut self.store.perfil.lectura,
+                                    l,
+                                    l.label(),
+                                );
+                            }
+                        });
+                    if c.response.changed() {
+                        self.store.save_perfil();
+                    }
+                    ui.label(
+                        RichText::new("«Tira» muestra las páginas E-Hentai seguidas en vertical")
+                            .weak(),
+                    );
+                });
                 ui.add(
                     egui::Slider::new(&mut self.store.perfil.celda, 110.0..=320.0)
                         .text("tamaño de miniatura"),
@@ -5022,6 +5453,8 @@ impl eframe::App for FemApp {
             }
             Fase::Normal => {}
         }
+        #[cfg(not(target_os = "android"))]
+        self.maybe_shot(ui.ctx());
 
         // F11: pantalla completa. El estado real de la ventana se vigila por
         // si el gestor de ventanas la sale por su cuenta (p. ej. super+f);

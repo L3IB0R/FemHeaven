@@ -1,8 +1,8 @@
 # FemHeaven 🌸
 
-Galería de imágenes para Linux: busca en boorus, mira las fotos en un visor
-integrado, guarda tus favoritas y ten tu propio rincón con perfil y un feed
-hecho a tu gusto. Hecho en Rust + egui.
+Galería de imágenes para **Linux y Android**: busca en boorus, mira las fotos
+en un visor integrado, guarda tus favoritas y ten tu propio rincón con perfil
+y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 ## Arranque
 
@@ -39,6 +39,11 @@ con esta fuente; las URLs de imagen caducan, así que se piden siempre
 frescas. **todas** no la incluye: esa opción es solo los 5 boorus. El
 botón `?` de la barra explica qué trae cada fuente.
 
+En **Perfil → Tema y ajustes → modo del visor** (también en **Perfil** en
+Android) eliges **Página** (una por pantalla) o **Tira** (páginas seguidas
+en vertical con scroll continuo). La Tira está disponible en Linux y Android
+desde v0.9.4.
+
 Búsqueda por tags con **autocompletado** (Danbooru), **chips** para quitar
 tags de un clic, **Enter busca lo escrito**, filtro de contenido
 «solo seguro / todo» (**todo por defecto**) y orden «reciente / mejor
@@ -58,6 +63,11 @@ después de buscar.
 La pestaña **Feed** mezcla en ronda tus **categorías** y **artistas**
 (por ejemplo `tokifuji`) desde la fuente que tengas elegida. Se edita en
 **Perfil → Tu feed** y nada de eso limita lo que puedes buscar en Galería.
+
+Si dejaste una galería de E-Hentai a medias, arriba del Feed aparece
+**«seguir leyendo»**: carrusel con miniatura, título, barra de progreso y
+página (`pág N/M`) y una `×` para quitarla. Al pulsarla se reabre la galería
+por esa misma página (también en Linux desde v0.9.4).
 
 ## Vídeos
 
@@ -93,7 +103,8 @@ sigue intacta):
   vista previa, la hoja, el visor y al final deja salir a Android.
 - **Seguir leyendo**: carrusel en el Feed con lo que estabas leyendo; al
   tocarlo se abre la galería por esa misma página. La **Tira** acepta
-  toques en su barra de progreso para saltar.
+  toques en su barra de progreso para saltar y está también en Linux
+  (v0.9.4).
 - **Guardar** deja la imagen en la **Galería del teléfono**
   (`Pictures/FemHeaven`); los vídeos van a `Movies/FemHeaven` y se abren
   con el **reproductor del sistema** (se descargan primero, porque varios
@@ -188,7 +199,8 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 **Visor**
 - `←` `→` — imagen anterior / siguiente (en E-Hentai: página de la
   galería —las siguientes vienen precargadas—; al llegar a la última o a
-  la primera se queda en ella, sin saltar a otra galería)
+  la primera se queda en ella, sin saltar a otra galería). En **Tira**
+  `←` `→` saltan a la página anterior / siguiente y la rueda desplaza
 - rueda del ratón — zoom · arrastrar — mover
 - `+` `-` — zoom · `0` / `r` — reset
 - `F` — favorita · `S` — guardar la imagen
@@ -278,6 +290,11 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       miniatura borrosa. El salto de la tira se mantiene fijo mientras
       llegan las imágenes y abrir una tarjeta usa su **id**, no su
       posición (si el listado se refresca, abre el contenido correcto)
+- [x] M41 — v0.9.4 (Linux): **paridad de escritorio con Android**: el
+      modo **Tira** (scroll vertical continuo de las páginas de E-Hentai),
+      el carrusel **«seguir leyendo»** en el Feed y el ajuste **modo del
+      visor (Página / Tira)** en Perfil llegan al escritorio. El APK
+      Android se mantiene en v0.9.3 (su interfaz táctil no cambia)
 - [x] M40 — v0.9.3: en E-Hentai las flechas **se quedan en la última
       página** (y en la primera) al llegar al borde: ya no saltan a otra
       galería. La vista previa ofrece **continuar en la página N** si ya
