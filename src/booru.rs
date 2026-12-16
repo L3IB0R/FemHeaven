@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::LazyLock;
 
-pub const UA: &str = "FemHeaven/0.9.1 (personal gallery)";
+pub const UA: &str = "FemHeaven/0.9.2 (personal gallery)";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub enum Source {
@@ -331,6 +331,36 @@ static EH_IMG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"id="img" src="([
 /// H@H asignado está caído, este parámetro devuelve otro que sí responde.
 static EH_NL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"nl\('([^']+)'\)"#).unwrap());
 
+// ---- Metadatos de una galería (vista previa antes de abrirla) ----
+/// Título de la galería (`<h1 id="gn">…</h1>`).
+static EH_META_TITULO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<h1 id="gn"[^>]*>(.*?)</h1>"#).unwrap());
+/// Categoría (`<div id="gdc"><div class="cs ct1">Misc</div></div>`).
+static EH_META_CAT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<div id="gdc"[^>]*>\s*<div[^>]*>(.*?)</div>"#).unwrap());
+/// Subidor (`<div id="gdn"><a href="…/uploader/jayhn">jayhn</a>`).
+static EH_META_SUBIDOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<div id="gdn"[^>]*>\s*<a[^>]*>([^<]+)</a>"#).unwrap());
+/// Filas de datos de la galería (`<td class="gdt1">Length:</td><td…>`).
+static EH_META_DATO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)<td class="gdt1">([^<]+):</td>\s*<td class="gdt2"[^>]*>(.*?)</td>"#).unwrap()
+});
+/// Nota media (`Average: 2.09`) y número de votos.
+static EH_META_RATING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)id="rating_label"[^>]*>\s*Average:\s*([0-9.]+)"#).unwrap());
+static EH_META_VOTOS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)id="rating_count"[^>]*>\s*(\d+)"#).unwrap());
+/// Fila de tags de la galería (namespace + celda con sus enlaces).
+static EH_META_TAG_ROW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)<td class="tc">\s*([^<]*?):\s*</td>\s*<td>(.*?)</td>\s*</tr>"#).unwrap()
+});
+/// Enlace de un tag: `href="…/tag/namespace:tag"` y su texto visible.
+static EH_META_TAG_A: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)href="https://e-hentai\.org/tag/([^"]+)"[^>]*>(.*?)</a>"#).unwrap()
+});
+/// Cualquier etiqueta HTML (para limpiar textos de datos).
+static EH_HTML_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)<[^>]*>"#).unwrap());
+
 /// Busca en E-Hentai: una tarjeta por galería. `page` 0-based con bloques
 /// de 25 (`&next=`). El orden y el contenido «seguro» no son soportados
 /// por el servidor: `Rating::Seguro` se rechaza aquí mismo.
@@ -427,6 +457,131 @@ pub fn parse_eh_imagen(html: &str) -> Option<String> {
 /// Token `nl` que la propia página usa cuando su nodo de imágenes falla.
 pub fn parse_eh_nl(html: &str) -> Option<String> {
     Some(EH_NL.captures(html)?[1].to_string())
+}
+
+/// Datos de una galería de E-Hentai que se muestran en la vista previa.
+#[derive(Clone, Debug, Default)]
+pub struct EhMeta {
+    pub titulo: String,
+    pub categoria: String,
+    pub subidor: String,
+    pub fecha: String,
+    pub idioma: String,
+    pub tamano: String,
+    pub paginas: usize,
+    pub favoritos: String,
+    pub rating: Option<f32>,
+    pub votos: u32,
+    /// Tags como (namespace, tag) ya decodificados: («artist», «ekynoxe»).
+    pub tags: Vec<(String, String)>,
+}
+
+impl EhMeta {
+    /// Nombres de artista etiquetados (puede no haber ninguno).
+    pub fn artistas(&self) -> Vec<&str> {
+        self.tags
+            .iter()
+            .filter(|(ns, _)| ns.eq_ignore_ascii_case("artist"))
+            .map(|(_, t)| t.as_str())
+            .collect()
+    }
+}
+
+/// Lee los metadatos de la página de una galería de E-Hentai.
+pub fn parse_eh_meta(html: &str) -> EhMeta {
+    let mut m = EhMeta::default();
+    if let Some(c) = EH_META_TITULO.captures(html) {
+        m.titulo = limpio(&html_dec(&c[1]));
+    }
+    if let Some(c) = EH_META_CAT.captures(html) {
+        m.categoria = limpio(&html_dec(&c[1]));
+    }
+    if let Some(c) = EH_META_SUBIDOR.captures(html) {
+        m.subidor = limpio(&html_dec(&c[1]));
+    }
+    for c in EH_META_DATO.captures_iter(html) {
+        let clave = c[1].trim();
+        let valor = limpio(&html_dec(&c[2]));
+        match clave {
+            "Posted" => m.fecha = valor,
+            "Language" => m.idioma = valor,
+            "File Size" => m.tamano = valor,
+            "Favorited" => m.favoritos = valor,
+            "Length" => {
+                m.paginas = valor
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    if m.paginas == 0 {
+        m.paginas = parse_eh_total(html).unwrap_or(0);
+    }
+    if let Some(c) = EH_META_RATING.captures(html) {
+        m.rating = c[1].parse().ok();
+    }
+    if let Some(c) = EH_META_VOTOS.captures(html) {
+        m.votos = c[1].parse().unwrap_or(0);
+    }
+    for fila in EH_META_TAG_ROW.captures_iter(html) {
+        let ns_fila = fila[1].trim().to_string();
+        for c in EH_META_TAG_A.captures_iter(&fila[2]) {
+            let completo = pct_dec(&c[1]);
+            let (ns, tag) = match completo.split_once(':') {
+                Some((ns, t)) => (ns.trim().to_string(), t.trim().to_string()),
+                None => (ns_fila.clone(), completo.trim().to_string()),
+            };
+            if tag.is_empty() {
+                continue;
+            }
+            let visible = limpio(&html_dec(&c[2]));
+            let tag = if visible.is_empty() { tag } else { visible };
+            if !m.tags.iter().any(|(n, t)| n == &ns && t == &tag) {
+                m.tags.push((ns, tag));
+            }
+        }
+    }
+    m
+}
+
+/// Quita etiquetas HTML y normaliza espacios.
+fn limpio(s: &str) -> String {
+    let sin = EH_HTML_TAG.replace_all(s, " ");
+    sin.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Decodifica `+` y `%XX` de un href de tag.
+fn pct_dec(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < b.len() => {
+                let h = (b[i + 1] as char).to_digit(16);
+                let l = (b[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (h, l) {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decodifica las entidades HTML más comunes de los títulos.
@@ -715,6 +870,51 @@ mod tests {
         // El icono de torrents (g/t.png) no se cuela como miniatura.
         let sin_thumb = r#"<div class="glthumb"><img src="https://ehgt.org/g/t.png" /></div>"#;
         assert!(parse_eh_busqueda(sin_thumb).is_empty());
+    }
+
+    /// Metadatos de una galería real (#4405583): título, categoría,
+    /// subidor, datos, nota, votos y tags por namespace (artist incluido).
+    #[test]
+    fn eh_meta_parsea_galeria_real() {
+        let html = r##"<div id="gd2"><h1 id="gn">Nanorumi-Pretty-Pridot-Femboy-Ver.-PART-3 [AI Generated]</h1></div>
+<div id="gmid"><div id="gd3"><div id="gdc"><div class="cs ct1" onclick="document.location='https://e-hentai.org/misc'">Misc</div></div>
+<div id="gdn"><a href="https://e-hentai.org/uploader/jayhn">jayhn</a>&nbsp; <a href="#">x</a></div></div>
+<div id="gdd"><table><tr><td class="gdt1">Posted:</td><td class="gdt2">2026-12-14 23:58</td></tr>
+<tr><td class="gdt1">Language:</td><td class="gdt2">Japanese &nbsp;</td></tr>
+<tr><td class="gdt1">File Size:</td><td class="gdt2">38.04 MiB</td></tr>
+<tr><td class="gdt1">Length:</td><td class="gdt2">20 pages</td></tr>
+<tr><td class="gdt1">Favorited:</td><td class="gdt2" id="favcount">57 times</td></tr></table></div>
+<div id="gdr"><table><tr><td id="grt3"><span id="rating_count">23</span></td></tr><tr><td id="rating_label" colspan="3">Average: 2.09</td></tr></table></div>
+<div id="taglist"><table>
+<tr><td class="tc">language:</td><td><div id="td_language:english" class="gtl"><a id="ta_language:english" href="https://e-hentai.org/tag/language:english">english</a></div></td></tr>
+<tr><td class="tc">male:</td><td><div id="td_male:tomgirl" class="gtl"><a href="https://e-hentai.org/tag/male:tomgirl">tomgirl</a></div></td></tr>
+<tr><td class="tc">artist:</td><td><div id="td_artist:ruin_abyss" class="gtl"><a href="https://e-hentai.org/tag/artist:ruin+abyss">ruin abyss</a></div></td></tr>
+<tr><td class="tc">other:</td><td><div id="td_other:ai_generated" class="gtl"><a href="https://e-hentai.org/tag/other:ai+generated">ai generated</a></div></td></tr>
+</table></div>"##;
+        let m = parse_eh_meta(html);
+        assert_eq!(
+            m.titulo,
+            "Nanorumi-Pretty-Pridot-Femboy-Ver.-PART-3 [AI Generated]"
+        );
+        assert_eq!(m.categoria, "Misc");
+        assert_eq!(m.subidor, "jayhn");
+        assert_eq!(m.fecha, "2026-12-14 23:58");
+        assert_eq!(m.idioma, "Japanese");
+        assert_eq!(m.tamano, "38.04 MiB");
+        assert_eq!(m.paginas, 20);
+        assert_eq!(m.favoritos, "57 times");
+        assert_eq!(m.rating, Some(2.09));
+        assert_eq!(m.votos, 23);
+        assert_eq!(m.artistas(), vec!["ruin abyss"]);
+        assert!(
+            m.tags
+                .iter()
+                .any(|(n, t)| n == "other" && t == "ai generated")
+        );
+        // Sin datos no inventa nada.
+        let vacio = parse_eh_meta("<html></html>");
+        assert!(vacio.titulo.is_empty() && vacio.tags.is_empty());
+        assert!(vacio.artistas().is_empty());
     }
 
     /// E-Hentai está en el selector pero FUERA de «todas» (5 boorus) y

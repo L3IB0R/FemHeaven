@@ -325,6 +325,15 @@ struct EhGuardar {
     base: String,
 }
 
+/// Vista previa de una galería de E-Hentai antes de abrirla: se pide su
+/// página y se muestran miniatura, título, artista (buscable), datos y tags.
+struct EhVista {
+    /// Tarjeta de la que salió (id, URL de la galería, miniatura…).
+    post: Post,
+    meta: Option<crate::booru::EhMeta>,
+    error: Option<String>,
+}
+
 pub struct FemApp {
     ctx: egui::Context,
     agent: Arc<ureq::Agent>,
@@ -433,6 +442,8 @@ pub struct FemApp {
     /// Última página vista de cada galería (id → índice 0-based): el 💾
     /// de la tarjeta guarda ESA página, no la portada.
     eh_ultima: HashMap<u64, usize>,
+    /// Vista previa abierta de una galería de E-Hentai (None = ninguna).
+    eh_vista: Option<EhVista>,
     /// Contador de aperturas de galería para la tira: cada apertura usa
     /// un `id_salt` nuevo, así el scroll no hereda la posición vieja.
     #[cfg(target_os = "android")]
@@ -616,6 +627,7 @@ impl FemApp {
             eh_bajar: None,
             eh_guardar: None,
             eh_ultima: HashMap::new(),
+            eh_vista: None,
             #[cfg(target_os = "android")]
             tira_gen: 0,
             #[cfg(target_os = "android")]
@@ -1001,6 +1013,21 @@ impl FemApp {
                         self.status = format!("descarga interrumpida: {msg}");
                     }
                 }
+                Msg::EhMeta { gen_id, id, meta } if gen_id == self.gen_id => {
+                    if let Some(v) = self.eh_vista.as_mut()
+                        && v.post.id == id
+                    {
+                        v.meta = Some(meta);
+                        v.error = None;
+                    }
+                }
+                Msg::EhMetaFail { gen_id, id, msg } if gen_id == self.gen_id => {
+                    if let Some(v) = self.eh_vista.as_mut()
+                        && v.post.id == id
+                    {
+                        v.error = Some(msg);
+                    }
+                }
                 Msg::EhPagina {
                     gen_id,
                     id,
@@ -1285,7 +1312,6 @@ impl FemApp {
         let p = l.a_post();
         self.movil.hoja = None;
         self.movil.barras = true;
-        self.movil.tira_sel = None;
         self.movil.tira_salto = None;
         self.suelto = Some(p);
         self.show_post(0);
@@ -1320,7 +1346,6 @@ impl FemApp {
         };
         self.movil.hoja = None;
         self.movil.barras = true;
-        self.movil.tira_sel = None;
         self.movil.tira_salto = None;
         self.suelto = Some(p);
         self.tags.clear();
@@ -1574,6 +1599,419 @@ impl FemApp {
     }
 
     // ---------- E-Hentai: galerías y páginas ----------
+
+    /// Abre la vista previa de una galería de E-Hentai y pide sus datos.
+    fn abrir_vista_eh(&mut self, p: &Post) {
+        self.eh_vista = Some(EhVista {
+            post: p.clone(),
+            meta: None,
+            error: None,
+        });
+        self.ensure_thumbs(vec![(p.fuente, p.id, p.thumb.clone())]);
+        let _ = self.tx_view.send(ViewJob::EhMeta {
+            gen_id: self.gen_id,
+            id: p.id,
+            url: p.view.clone(),
+        });
+    }
+
+    /// Vuelve a pedir los datos de la vista previa tras un fallo.
+    fn reintentar_eh_meta(&mut self, p: &Post) {
+        if let Some(v) = self.eh_vista.as_mut() {
+            v.error = None;
+            v.meta = None;
+        }
+        let _ = self.tx_view.send(ViewJob::EhMeta {
+            gen_id: self.gen_id,
+            id: p.id,
+            url: p.view.clone(),
+        });
+    }
+
+    /// Abre la galería desde la vista previa (sin volver a pasar por ella).
+    fn abrir_eh_ahora(&mut self, p: Post) {
+        self.eh_vista = None;
+        #[cfg(target_os = "android")]
+        {
+            self.movil.barras = true;
+            self.movil.tira_salto = None;
+        }
+        if let Some(idx) = self
+            .active_list()
+            .iter()
+            .position(|q| q.fuente == p.fuente && q.id == p.id)
+        {
+            self.show_post(idx);
+        } else {
+            self.suelto = Some(p);
+            self.show_post(0);
+        }
+    }
+
+    /// Busca en E-Hentai desde la vista previa (artista, subidor o tag).
+    fn buscar_en_eh(&mut self, consulta: String) {
+        self.eh_vista = None;
+        #[cfg(target_os = "android")]
+        {
+            self.movil_ir(movil::Sec::Buscar);
+            self.movil.filtros = false;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if self.tab != Tab::Galeria {
+                self.set_tab(Tab::Galeria);
+            }
+        }
+        self.tags = consulta;
+        self.user_search(0);
+    }
+
+    /// Vista previa modal de galería E-Hentai: miniatura, título, artista
+    /// y subidor buscables, datos y tags. Tocar fuera o Esc la cierra.
+    fn eh_vista_ui(&mut self, ctx: &egui::Context) {
+        let Some(v) = self.eh_vista.as_ref() else {
+            return;
+        };
+        let post = v.post.clone();
+        let meta = v.meta.clone();
+        let error = v.error.clone();
+        let accent = self.accent;
+        let pantalla = ctx.content_rect();
+        let mut cerrar = false;
+        let mut abrir = false;
+        let mut reintentar = false;
+        let mut buscar: Option<String> = None;
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cerrar = true;
+        }
+
+        // Fondo: tocar fuera de la tarjeta cierra.
+        let fondo = egui::Area::new(egui::Id::unique("fh_ehvista_fondo"))
+            .order(egui::Order::Middle)
+            .fixed_pos(pantalla.left_top())
+            .constrain(false)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(155));
+                resp.clicked()
+            });
+        if fondo.inner {
+            cerrar = true;
+        }
+
+        let ancho = (pantalla.width() - 28.0).clamp(280.0, 390.0);
+        let alto_scroll = (pantalla.height() * 0.56).clamp(220.0, 520.0);
+        let tomando = meta.is_none() && error.is_none();
+
+        egui::Window::new("vista_eh")
+            .id(egui::Id::unique("fh_ehvista"))
+            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -8.0))
+            .order(egui::Order::Foreground)
+            .resizable(false)
+            .collapsible(false)
+            .title_bar(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(26, 25, 36))
+                    .corner_radius(22.0)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(58, 56, 76)))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(ancho);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
+
+                // Cabecera: id, categoría y cerrar.
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("#{}", post.id))
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::from_rgb(236, 234, 246)),
+                    );
+                    if let Some(m) = &meta
+                        && !m.categoria.is_empty()
+                    {
+                        egui::Frame::new()
+                            .fill(accent.gamma_multiply(0.18))
+                            .corner_radius(999.0)
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&m.categoria).size(11.5).color(accent));
+                            });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let x = ui.add(
+                            egui::Button::new(RichText::new("×").size(22.0))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        );
+                        if x.clicked() {
+                            cerrar = true;
+                        }
+                    });
+                });
+
+                egui::ScrollArea::vertical()
+                    .id_salt("fh_ehvista_scroll")
+                    .max_height(alto_scroll)
+                    .show(ui, |ui| {
+                        // Miniatura de la galería (la de la tarjeta).
+                        let alto_img = (ancho * 0.55).clamp(140.0, 220.0);
+                        let (r, _) =
+                            ui.allocate_exact_size(Vec2::new(ancho, alto_img), Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(r, 14.0, Color32::from_rgb(18, 17, 25));
+                        if let Some(t) = self.thumbs.get(&(post.fuente, post.id)) {
+                            let (w, h) = (t.w as f32, t.h as f32);
+                            if w > 0.0 && h > 0.0 {
+                                let fit = (r.width() / w).min(r.height() / h);
+                                let size =
+                                    Vec2::new(w * fit, h * fit).min(r.size() - Vec2::splat(4.0));
+                                let dst =
+                                    Rect::from_center_size(r.center(), size.max(Vec2::splat(1.0)));
+                                let clip = p.with_clip_rect(r.shrink(1.0));
+                                clip.image(
+                                    t.handle.id(),
+                                    dst,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                        } else {
+                            p.text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                "miniatura",
+                                FontId::proportional(13.0),
+                                Color32::from_rgb(100, 98, 118),
+                            );
+                        }
+
+                        // Título (mientras llegan los datos, el de la tarjeta).
+                        let titulo = meta
+                            .as_ref()
+                            .map(|m| m.titulo.clone())
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| {
+                                if tomando {
+                                    String::new()
+                                } else {
+                                    post.tags.clone()
+                                }
+                            });
+                        if !titulo.is_empty() {
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(titulo)
+                                        .size(17.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(242, 240, 252)),
+                                )
+                                .wrap(),
+                            );
+                        }
+
+                        if tomando {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(18.0));
+                                ui.label(
+                                    RichText::new("leyendo datos de la galería…")
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(170, 168, 188)),
+                                );
+                            });
+                        }
+                        if let Some(e) = &error {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("no pude leer los datos: {e}"))
+                                        .size(12.5)
+                                        .color(Color32::from_rgb(221, 150, 158)),
+                                )
+                                .wrap(),
+                            );
+                        }
+
+                        if let Some(m) = &meta {
+                            // Artistas: cada uno busca más obras suyas.
+                            let artistas = m.artistas();
+                            if !artistas.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("artista").size(11.0).weak());
+                                ui.horizontal_wrapped(|ui| {
+                                    for a in &artistas {
+                                        let b = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(format!("{a}  ›"))
+                                                    .size(14.5)
+                                                    .strong()
+                                                    .color(accent),
+                                            )
+                                            .fill(accent.gamma_multiply(0.16))
+                                            .stroke(Stroke::new(1.0, accent.gamma_multiply(0.7)))
+                                            .corner_radius(999.0),
+                                        );
+                                        if b.clicked() {
+                                            buscar = Some(format!("artist:{a}"));
+                                        }
+                                    }
+                                });
+                            }
+                            // Subidor: también buscable (E-Hentai lo admite).
+                            if !m.subidor.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("subido por").size(11.0).weak());
+                                    let b = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(format!("{}  ›", m.subidor))
+                                                .size(13.5)
+                                                .color(Color32::from_rgb(224, 222, 238)),
+                                        )
+                                        .fill(Color32::from_rgb(36, 34, 50))
+                                        .stroke(Stroke::new(1.0, Color32::from_rgb(72, 70, 92)))
+                                        .corner_radius(999.0),
+                                    );
+                                    if b.clicked() {
+                                        buscar = Some(format!("uploader:{}", m.subidor));
+                                    }
+                                });
+                            }
+
+                            // Datos relacionados en una línea que se ajusta.
+                            let mut datos: Vec<String> = Vec::new();
+                            if m.paginas > 0 {
+                                datos.push(format!("{} págs", m.paginas));
+                            }
+                            if let Some(r) = m.rating {
+                                if m.votos > 0 {
+                                    datos.push(format!("★ {r:.2} ({})", m.votos));
+                                } else {
+                                    datos.push(format!("★ {r:.2}"));
+                                }
+                            }
+                            if !m.favoritos.is_empty() {
+                                datos.push(format!("♥ {}", m.favoritos));
+                            }
+                            if !m.idioma.is_empty() {
+                                datos.push(m.idioma.clone());
+                            }
+                            if !m.tamano.is_empty() {
+                                datos.push(m.tamano.clone());
+                            }
+                            if !m.fecha.is_empty() {
+                                datos.push(m.fecha.clone());
+                            }
+                            if !datos.is_empty() {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(datos.join("  ·  "))
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(182, 179, 200)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+
+                            // Resto de tags, tocables para buscar.
+                            let otros: Vec<&(String, String)> = m
+                                .tags
+                                .iter()
+                                .filter(|(ns, t)| {
+                                    !ns.eq_ignore_ascii_case("artist")
+                                        && !ns.eq_ignore_ascii_case("language")
+                                        && !t.is_empty()
+                                })
+                                .collect();
+                            if !otros.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("etiquetas").size(11.0).weak());
+                                ui.horizontal_wrapped(|ui| {
+                                    for (ns, t) in otros {
+                                        let texto = if ns.is_empty() {
+                                            t.clone()
+                                        } else {
+                                            format!("{ns}: {t}")
+                                        };
+                                        let b = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(texto)
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(214, 211, 230)),
+                                            )
+                                            .fill(Color32::from_rgb(34, 32, 46))
+                                            .stroke(Stroke::new(1.0, Color32::from_rgb(64, 62, 82)))
+                                            .corner_radius(999.0),
+                                        );
+                                        if b.clicked() {
+                                            buscar = Some(format!("{ns}:{t}").trim().to_string());
+                                            if buscar.as_deref() == Some(":") {
+                                                buscar = Some(t.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    });
+
+                ui.add_space(6.0);
+                // Pie: reintentar (si falló) y abrir la galería.
+                if error.is_some()
+                    && ui
+                        .add_sized(
+                            Vec2::new(ancho, 40.0),
+                            egui::Button::new(
+                                RichText::new("↻ reintentar datos")
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(224, 222, 238)),
+                            )
+                            .fill(Color32::from_rgb(34, 32, 48))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(70, 68, 90)))
+                            .corner_radius(12.0),
+                        )
+                        .clicked()
+                {
+                    reintentar = true;
+                }
+                if ui
+                    .add_sized(
+                        Vec2::new(ancho, 46.0),
+                        egui::Button::new(
+                            RichText::new("abrir galería")
+                                .size(16.0)
+                                .strong()
+                                .color(Color32::from_rgb(18, 17, 24)),
+                        )
+                        .fill(accent)
+                        .corner_radius(13.0),
+                    )
+                    .clicked()
+                {
+                    abrir = true;
+                }
+            });
+
+        if let Some(q) = buscar {
+            self.buscar_en_eh(q);
+            return;
+        }
+        if reintentar {
+            self.reintentar_eh_meta(&post);
+        }
+        if cerrar {
+            self.eh_vista = None;
+        }
+        if abrir {
+            self.abrir_eh_ahora(post);
+        }
+    }
 
     /// Pide la primera página de enlaces de una galería; cuando llegue,
     /// `Msg::EhGaleria` dispara la descarga de la imagen.
@@ -2066,7 +2504,6 @@ impl FemApp {
             }
         }
         self.eh_idx = pag;
-        self.movil.tira_sel = None;
         if self.tira_activa() {
             self.movil.tira_salto = Some(pag);
             self.movil.tira_pin = None;
@@ -3061,7 +3498,17 @@ impl FemApp {
         self.focus_scroll = false;
 
         if let Some(i) = opened {
-            self.show_post(i);
+            if let Some(p) = self
+                .active_list()
+                .get(i)
+                .filter(|p| p.fuente == Source::EHentai)
+                .cloned()
+            {
+                // E-Hentai: primero la vista previa (miniatura y datos).
+                self.abrir_vista_eh(&p);
+            } else {
+                self.show_post(i);
+            }
         }
         if let Some(i) = saved {
             self.save_post(i);
@@ -4685,6 +5132,9 @@ impl eframe::App for FemApp {
             _ if self.view_idx.is_some() => self.draw_viewer(ui),
             _ => self.draw_grid(ui),
         });
+
+        // Vista previa de galería E-Hentai (si está abierta).
+        self.eh_vista_ui(ui.ctx());
 
         // Botón flotante para salir de pantalla completa (el ratón no tiene
         // otra manera: F11 también sale, pero no siempre está a mano).

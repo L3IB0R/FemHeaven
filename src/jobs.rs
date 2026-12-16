@@ -58,6 +58,9 @@ pub enum ViewJob {
         url: String,
         bloque: usize,
     },
+    /// E-Hentai: lee los metadatos de la página de la galería para la
+    /// vista previa (título, artista, tags, nota…). No baja páginas.
+    EhMeta { gen_id: u64, id: u64, url: String },
     /// E-Hentai: resuelve la URL fresca de una imagen (`/s/` → `src`)
     /// y la baja. La URL de imagen caduca: no se guarda nunca.
     /// `idx` es la página dentro de la galería: la respuesta puede
@@ -135,6 +138,18 @@ pub enum Msg {
     },
     /// E-Hentai: falló un bloque de URLs (visible o pedido por adelantado).
     EhGaleriaFail {
+        gen_id: u64,
+        id: u64,
+        msg: String,
+    },
+    /// E-Hentai: metadatos de la galería para la vista previa.
+    EhMeta {
+        gen_id: u64,
+        id: u64,
+        meta: crate::booru::EhMeta,
+    },
+    /// E-Hentai: no se pudieron leer los metadatos de la galería.
+    EhMetaFail {
         gen_id: u64,
         id: u64,
         msg: String,
@@ -788,6 +803,27 @@ pub fn spawn_view_thread(
                             // Error propio: no tira abajo lo que el usuario
                             // esté mirando (Msg::Fail es para el visor).
                             let _ = tx.send(Msg::EhGaleriaFail {
+                                gen_id,
+                                id,
+                                msg: format!("{e:#}"),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                ViewJob::EhMeta { gen_id, id, url } => {
+                    std::thread::sleep(PAUSA_EH);
+                    let res = fetch_text(&agent, &url).map(|html| Msg::EhMeta {
+                        gen_id,
+                        id,
+                        meta: booru::parse_eh_meta(&html),
+                    });
+                    match res {
+                        Ok(m) => {
+                            let _ = tx.send(m);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::EhMetaFail {
                                 gen_id,
                                 id,
                                 msg: format!("{e:#}"),

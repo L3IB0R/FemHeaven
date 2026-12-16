@@ -276,3 +276,12 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       miniatura borrosa. El salto de la tira se mantiene fijo mientras
       llegan las imágenes y abrir una tarjeta usa su **id**, no su
       posición (si el listado se refresca, abre el contenido correcto)
+- [x] M39 — v0.9.2: **vista previa de galerías E-Hentai** al tocar una
+      tarjeta: miniatura, título, artista y subidor buscables con un
+      toque (búsqueda `artist:` / `uploader:` en E-Hentai), datos
+      (páginas, nota, favoritos, idioma, tamaño, fecha) y tags también
+      buscables. La **tira estrena pantalla completa** (un toque en la
+      página oculta barras e indicador), se quitó la selección cian y el
+      botón de flecha de descarga completa: queda un solo 💾 que guarda
+      la página enfocada (en página) o la primera visible (en tira), con
+      aviso visible dentro del visor

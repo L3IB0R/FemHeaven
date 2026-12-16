@@ -105,8 +105,6 @@ pub struct Movil {
     pub hoja_colec: Option<usize>,
     /// Borrador de colección dentro de la sub-hoja.
     pub nueva_colec_hoja: String,
-    /// Página seleccionada en el modo tira (para guardar esa y no la primera).
-    pub tira_sel: Option<usize>,
     /// Página a la que hay que saltar al abrir la tira (continuar leyendo).
     pub tira_salto: Option<usize>,
     /// Hasta cuándo se reaplica ese salto: mientras las imágenes de
@@ -141,7 +139,6 @@ impl Default for Movil {
             edge_origen: None,
             hoja_colec: None,
             nueva_colec_hoja: String::new(),
-            tira_sel: None,
             tira_salto: None,
             tira_pin: None,
             cache_bytes: None,
@@ -450,6 +447,8 @@ impl FemApp {
         // Visor inmersivo a pantalla completa.
         if self.view_idx.is_some() {
             self.movil_visor(ui);
+            // Avisos útiles también dentro del visor (guardar, error…).
+            self.movil_status(ui);
             return;
         }
 
@@ -497,6 +496,9 @@ impl FemApp {
         ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
             self.movil_nav(ui);
         });
+
+        // Vista previa de galería E-Hentai (si está abierta).
+        self.eh_vista_ui(ui.ctx());
 
         // Aviso flotante del estado (arriba, sin estorbar).
         self.movil_status(ui);
@@ -575,8 +577,9 @@ impl FemApp {
             });
     }
 
-    fn movil_ir(&mut self, sec: Sec) {
+    pub(super) fn movil_ir(&mut self, sec: Sec) {
         self.movil.hoja = None;
+        self.eh_vista = None;
         self.movil.sec = sec;
         match sec {
             Sec::Feed => {
@@ -611,6 +614,9 @@ impl FemApp {
     /// «Atrás» dentro de la app: cierra lo que esté abierto, de dentro
     /// hacia fuera. En la raíz (Feed) no hace nada y Android sale solo.
     fn movil_atras(&mut self) {
+        if self.eh_vista.take().is_some() {
+            return;
+        }
         if let Some(idx) = self.movil.hoja_colec.take() {
             // De la lista de colecciones se vuelve a la hoja de opciones.
             self.movil.hoja = Some(idx);
@@ -1041,6 +1047,9 @@ impl FemApp {
             self.zoom = 1.0;
             self.pan = Vec2::ZERO;
             self.status = "vídeo: se abrirá con el reproductor del teléfono".into();
+        } else if p.fuente == Source::EHentai {
+            // E-Hentai: antes de abrir, vista previa con sus datos.
+            self.abrir_vista_eh(&p);
         } else {
             self.show_post(idx);
         }
@@ -1718,11 +1727,10 @@ impl FemApp {
     // Visor inmersivo
     // ------------------------------------------------------------------
 
-    /// Pastilla de precarga: «cargando 2/9» con su barra fina. En el
-    /// visor de página se oculta en pantalla completa; en la tira va
-    /// siempre bajo la cabecera.
+    /// Pastilla de precarga: «cargando 2/9» con su barra fina. Se oculta
+    /// en pantalla completa (sin barras), también en la tira.
     fn movil_carga(&self, ui: &mut egui::Ui, area: Rect, accent: Color32, tira: bool) {
-        if !tira && !self.movil.barras {
+        if !self.movil.barras {
             return;
         }
         let Some((listas, total)) = carga_ventana(self) else {
@@ -1824,7 +1832,6 @@ impl FemApp {
             if !desde_borde && zoom <= 1.02 && dx.abs() > 56.0 {
                 self.zoom = 1.0;
                 self.pan = Vec2::ZERO;
-                self.movil.tira_sel = None;
                 self.step(if dx < 0.0 { 1 } else { -1 });
             }
         }
@@ -2006,8 +2013,11 @@ impl FemApp {
     ) {
         self.tira_entrar();
 
-        let top_h = 54.0;
-        let bar_h = 64.0;
+        // En pantalla completa (sin barras) el contenido ocupa todo; un
+        // toque sobre una página alterna las barras.
+        let barras = self.movil.barras;
+        let top_h = if barras { 54.0 } else { 0.0 };
+        let bar_h = if barras { 64.0 } else { 0.0 };
         let visible = Rect::from_min_max(
             Pos2::new(area.left(), area.top() + top_h),
             Pos2::new(area.right(), area.bottom() - bar_h),
@@ -2031,7 +2041,9 @@ impl FemApp {
                     );
                 }
             }
-            self.movil_barras_tira(ui, area, p, idx, accent);
+            if self.movil.barras {
+                self.movil_barras_tira(ui, area, p, idx, accent);
+            }
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 self.close_viewer();
             }
@@ -2125,7 +2137,8 @@ impl FemApp {
                         Pos2::new(ui.max_rect().left() + 4.0, y),
                         Vec2::new(ancho, *h),
                     );
-                    // Tocar una página la selecciona: el 💾 guarda ESA.
+                    // Tocar una página: si falló, reintenta; si no,
+                    // muestra/oculta las barras (pantalla completa).
                     let resp =
                         ui.interact(rect, Id::unique(("fh_tira_pag", p.id, i)), Sense::click());
                     if resp.clicked() {
@@ -2133,18 +2146,14 @@ impl FemApp {
                             .interact_pointer_pos()
                             .map(|pos| pos.y)
                             .unwrap_or(area.center().y);
-                        let en_barra = y_tap < area.top() + top_h || y_tap > area.bottom() - bar_h;
-                        if en_barra {
-                            // La barra ya se encarga: no se selecciona la
-                            // página que queda debajo.
-                        } else if self.eh_fallos.contains(&i) {
-                            self.reintentar_pagina(i);
-                        } else {
-                            self.movil.tira_sel = if self.movil.tira_sel == Some(i) {
-                                None
+                        let en_barra =
+                            barras && (y_tap < area.top() + 54.0 || y_tap > area.bottom() - 64.0);
+                        if !en_barra {
+                            if self.eh_fallos.contains(&i) {
+                                self.reintentar_pagina(i);
                             } else {
-                                Some(i)
-                            };
+                                self.movil.barras = !self.movil.barras;
+                            }
                         }
                     }
                     match cache.get(&i) {
@@ -2182,14 +2191,6 @@ impl FemApp {
                             );
                         }
                     }
-                    if self.movil.tira_sel == Some(i) {
-                        ui.painter().rect_stroke(
-                            rect,
-                            4.0,
-                            Stroke::new(2.5, accent),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
                 }
                 y += h + 4.0;
             }
@@ -2208,18 +2209,20 @@ impl FemApp {
         self.eh_podar();
         self.eh_precargar();
 
-        self.movil_carga(ui, area, accent, true);
         if carga_ventana(self).is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
-        self.movil_barras_tira(ui, area, p, idx, accent);
+        if self.movil.barras {
+            self.movil_carga(ui, area, accent, true);
+            self.movil_barras_tira(ui, area, p, idx, accent);
+        }
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             self.close_viewer();
         }
     }
 
-    /// Barras de la tira: arriba cerrar + página + progreso; abajo ♥, 💾
-    /// y ⬇. Siempre visibles (el scroll es del contenido, no de la UI).
+    /// Barras de la tira: arriba cerrar + página + progreso; abajo ♥ y
+    /// 💾 (un solo botón de guardado). Se ocultan en pantalla completa.
     fn movil_barras_tira(
         &mut self,
         ui: &mut egui::Ui,
@@ -2241,10 +2244,9 @@ impl FemApp {
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::NONE),
         );
-        let pag_mostrada = self.movil.tira_sel.unwrap_or(self.eh_idx);
         let titulo = match self.eh_total {
-            Some(t) => format!("#{}  ·  pág {}/{}", p.id, pag_mostrada + 1, t),
-            None => format!("#{}  ·  pág {}", p.id, pag_mostrada + 1),
+            Some(t) => format!("#{}  ·  pág {}/{}", p.id, self.eh_idx + 1, t),
+            None => format!("#{}  ·  pág {}", p.id, self.eh_idx + 1),
         };
         ui.painter().text(
             Pos2::new(cerrar.right() + 10.0, top.center().y),
@@ -2254,7 +2256,7 @@ impl FemApp {
             Color32::WHITE,
         );
         let total = self.eh_total.unwrap_or(self.eh_urls.len()).max(1);
-        let frac = ((pag_mostrada + 1) as f32 / total as f32).clamp(0.0, 1.0);
+        let frac = ((self.eh_idx + 1) as f32 / total as f32).clamp(0.0, 1.0);
         ui.painter().rect_filled(
             Rect::from_min_size(
                 Pos2::new(top.left(), top.bottom() - 2.0),
@@ -2284,7 +2286,7 @@ impl FemApp {
         );
         degradado(ui.painter(), bar, 0, 205);
         let margen = 8.0;
-        let w = (bar.width() - margen * 2.0 - 8.0 * 2.0) / 3.0;
+        let w = (bar.width() - margen * 2.0 - 8.0) / 2.0;
         let alto = 48.0;
         let y = bar.top() + (bar.height() - alto) / 2.0;
         let rect_de = |i: usize| {
@@ -2294,7 +2296,6 @@ impl FemApp {
             )
         };
         let es_fav = self.store.find_favorita(p.fuente, p.id).is_some();
-        let mut accion: Option<Accion> = None;
         let boton = |ui: &mut egui::Ui, r: Rect, txt: &str, color: Color32| -> bool {
             ui.put(
                 r,
@@ -2305,6 +2306,8 @@ impl FemApp {
             )
             .clicked()
         };
+        // Un solo botón de guardado: guarda la página que se está viendo
+        // arriba (la misma que dice la cabecera).
         if boton(
             ui,
             rect_de(0),
@@ -2315,18 +2318,10 @@ impl FemApp {
                 Color32::from_rgb(220, 220, 230)
             },
         ) {
-            accion = Some(Accion::Fav);
+            self.toggle_fav(idx);
         }
         if boton(ui, rect_de(1), "💾", Color32::from_rgb(220, 220, 230)) {
             self.save_post(idx);
-        }
-        if boton(ui, rect_de(2), "⬇", Color32::from_rgb(220, 220, 230)) {
-            accion = Some(Accion::Bajar);
-        }
-        match accion {
-            Some(Accion::Fav) => self.toggle_fav(idx),
-            Some(Accion::Bajar) => self.eh_bajar_toggle(),
-            _ => {}
         }
     }
 
@@ -2399,7 +2394,7 @@ impl FemApp {
         degradado(ui.painter(), bar, 0, 205);
 
         let margen = 8.0;
-        let w = (bar.width() - margen * 2.0 - 8.0 * 4.0) / 5.0;
+        let w = (bar.width() - margen * 2.0 - 8.0 * 3.0) / 4.0;
         let alto = 48.0;
         let y = bar.top() + (bar.height() - alto) / 2.0;
         let rect_de = |i: usize| {
@@ -2443,10 +2438,7 @@ impl FemApp {
         if boton(ui, rect_de(2), "💾", Color32::from_rgb(220, 220, 230)) {
             self.save_post(idx);
         }
-        if boton(ui, rect_de(3), "⬇", Color32::from_rgb(220, 220, 230)) {
-            accion = Some(Accion::Bajar);
-        }
-        if boton(ui, rect_de(4), "›", accent) {
+        if boton(ui, rect_de(3), "›", accent) {
             accion = Some(Accion::Sig);
         }
 
@@ -2462,7 +2454,6 @@ impl FemApp {
                 self.pan = Vec2::ZERO;
             }
             Some(Accion::Fav) => self.toggle_fav(idx),
-            Some(Accion::Bajar) => self.eh_bajar_toggle(),
             None => {}
         }
     }
@@ -2873,6 +2864,13 @@ impl FemApp {
             (Align2::CENTER_BOTTOM, Vec2::new(0.0, -(NAV_H + 10.0)))
         };
         let accent = self.accent;
+        // El aviso no debe desbordar la pantalla (rutas largas de guardado).
+        let aviso = if self.status.chars().count() > 48 {
+            let corto: String = self.status.chars().take(45).collect();
+            format!("{corto}…")
+        } else {
+            self.status.clone()
+        };
         egui::Area::new(Id::unique("fh_status_m"))
             .order(egui::Order::Foreground)
             .anchor(ancla.0, ancla.1)
@@ -2897,7 +2895,7 @@ impl FemApp {
                                 accent.gamma_multiply(alfa),
                             );
                             ui.label(
-                                RichText::new(&self.status)
+                                RichText::new(&aviso)
                                     .size(12.5)
                                     .color(Color32::from_rgba_unmultiplied(235, 232, 245, a)),
                             );
@@ -2935,5 +2933,4 @@ enum Accion {
     Ant,
     Sig,
     Fav,
-    Bajar,
 }
