@@ -1,8 +1,43 @@
 # FemHeaven 🌸
 
+[![Licencia MIT](https://img.shields.io/badge/licencia-MIT-ff69b4.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/L3IB0R/FemHeaven?color=ff69b4)](https://github.com/L3IB0R/FemHeaven/releases)
+[![Web](https://img.shields.io/badge/web-femheaven.surge.sh-ff69b4)](https://femheaven.surge.sh)
+
 Galería de imágenes para **Linux y Android**: busca en boorus, mira las fotos
 en un visor integrado, guarda tus favoritas y ten tu propio rincón con perfil
 y un feed hecho a tu gusto. Hecho en Rust + egui.
+
+> **+18** — FemHeaven es una app de contenido para adultos. Más info y
+> presentación en [femheaven.surge.sh](https://femheaven.surge.sh).
+
+## Descargar
+
+- **Linux (v0.9.4)** — clona el repo y ejecuta `./install.sh`, o baja el
+  binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
+- **Android (APK v0.9.3)** — descarga `FemHeaven.apk` de la
+  [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
+  en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
+  te lo pide el sistema.
+
+## Dependencias
+
+- **Rust** (edition 2024): instala con [rustup](https://rustup.rs).
+- **Linux** (X11 o Wayland): bibliotecas de desarrollo de X11/Wayland y
+  Vulkan/OpenGL según tu escritorio. Para compilar en Debian/Ubuntu suele
+  bastar con `build-essential pkg-config libx11-dev libxi-dev libxcursor-dev
+  libxrandr-dev libxkbcommon-dev libwayland-dev libvulkan-dev`.
+- **Vídeo**: `ffmpeg` (decodifica los clips dentro de la app) y `mpv` o
+  `ffplay` para el sonido; `xdg-open` para abrir fuera.
+- **Android**: JDK 21, Android SDK + NDK 27, `cargo-apk` y
+  `rustup target add aarch64-linux-android`.
+
+```bash
+# Linux: compilar e instalar
+git clone https://github.com/L3IB0R/FemHeaven.git
+cd FemHeaven
+./install.sh
+```
 
 ## Arranque
 
@@ -119,6 +154,15 @@ export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973
 export PATH=$JAVA_HOME/bin:$PATH
 cargo apk build --lib --release --target aarch64-linux-android
 adb install -r target/release/apk/FemHeaven.apk
+```
+
+Para firmar tu propio APK, añade a tu copia local de `Cargo.toml` (sin
+subirla) el bloque de firma con tu keystore:
+
+```toml
+[package.metadata.android.signing.release]
+path = "ruta/a/tu-keystore.jks"
+keystore_password = "tu-contraseña"
 ```
 
 Los datos viven en el almacenamiento interno de la app
@@ -311,3 +355,11 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       botón de flecha de descarga completa: queda un solo 💾 que guarda
       la página enfocada (en página) o la primera visible (en tira), con
       aviso visible dentro del visor
+
+## Licencia
+
+[MIT](LICENSE) © 2026 L3IB0R.
+
+FemHeaven no aloja imágenes: es un cliente para las APIs públicas de cada
+booru y para E-Hentai. El contenido pertenece a sus autores y cada fuente
+tiene sus propias normas; la app es solo para uso personal y +18.

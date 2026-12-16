@@ -2,6 +2,11 @@
 name = "femheaven"
 version = "0.9.4"
 edition = "2024"
+description = "Galería de imágenes NSFW para Linux y Android: boorus, E-Hentai, vídeos y feed personal"
+license = "MIT"
+repository = "https://github.com/L3IB0R/FemHeaven"
+homepage = "https://femheaven.surge.sh"
+readme = "README.md"
 
 # La app vive en una biblioteca compartida: sirve de cdylib para Android
 # (cargo-apk exige ese tipo) y de rlib para el binario de escritorio.
@@ -74,6 +79,8 @@ target_sdk_version = 34
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
+# La firma del APK se configura solo en tu copia local (ver README):
+# el keystore y su contraseña nunca se versionan.
 [package.metadata.android.application]
 label = "FemHeaven"
 icon = "@mipmap/ic_launcher"
