@@ -20,6 +20,17 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
 
+## Capturas
+
+Búsqueda `PC` en Safebooru (contenido seguro).
+
+| | Linux | Android |
+| --- | --- | --- |
+| **Galería** | <img src="docs/screenshots/linux-galeria.webp" width="420" alt="Galería Linux"/> | <img src="docs/screenshots/android-galeria.webp" width="180" alt="Galería Android"/> |
+| **Visor** | <img src="docs/screenshots/linux-visor.webp" width="420" alt="Visor Linux"/> | <img src="docs/screenshots/android-visor.webp" width="180" alt="Visor Android"/> |
+| **Perfil y ajustes** | <img src="docs/screenshots/linux-perfil.webp" width="420" alt="Perfil Linux"/> | <img src="docs/screenshots/android-perfil.webp" width="180" alt="Perfil Android"/> |
+| **Feed** | <img src="docs/screenshots/linux-feed.webp" width="420" alt="Feed Linux"/> | |
+
 ## Dependencias
 
 - **Rust** (edition 2024): instala con [rustup](https://rustup.rs).
