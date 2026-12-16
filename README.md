@@ -85,7 +85,13 @@ sigue intacta):
   inmersivo** a pantalla completa: pellizco para acercar, doble toque para
   ampliar, arrastre lateral para cambiar de página y toque central para
   ocultar las barras.
-- **Toque largo** en una tarjeta abre su hoja: abrir · favorita · guardar.
+- **Toque largo** en una tarjeta abre su hoja: abrir · favorita · guardar ·
+  📚 colecciones (con sub-hoja para añadir/quitar y crear una nueva).
+- **Atrás** con el gesto desde el borde o la tecla del sistema: cierra la
+  hoja, luego el visor, luego la colección y al final deja salir a Android.
+- **Seguir leyendo**: carrusel en el Feed con lo que estabas leyendo; al
+  tocarlo se abre la galería por esa misma página. La **Tira** acepta
+  toques en su barra de progreso para saltar.
 - **Guardar** deja la imagen en la **Galería del teléfono**
   (`Pictures/FemHeaven`); los vídeos van a `Movies/FemHeaven` y se abren
   con el **reproductor del sistema** (se descargan primero, porque varios
@@ -114,6 +120,7 @@ Los datos viven en el almacenamiento interno de la app
 ├── favoritas/        copias de tus favoritas
 ├── favoritas.json    índice: tags, fuente, id, fecha
 ├── colecciones.json  carpetas temáticas de favoritas
+├── lecturas.json     progreso de lectura (últimas 30 galerías)
 ├── exportaciones/    imágenes exportadas con ratio/resolución
 ├── descargas/        todas las descargas normales
 └── historial.json    últimas búsquedas
@@ -244,3 +251,18 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       modales), sin barra blanca en el carrusel de fuentes, sin avisos
       técnicos de carga en el móvil y hoja del toque largo con × y
       cierre al tocar fuera
+- [x] M35 — v0.9: **atrás** por gesto de borde y tecla física (hojas →
+      visor → colección → feed, con Android saliendo solo en la raíz),
+      caché con **poda LRU de 800 MB** y tarjeta de datos reales,
+      **colecciones** desde la hoja (✓ para añadir/quitar, crear con la
+      imagen dentro), **apariencia** con 6 acentos y 3 fondos, guardado
+      **idempotente** en la Galería (sin duplicar) y esqueletos
+      animados al cargar
+- [x] M36 — **continuar leyendo**: carrusel con miniaturas, título a dos
+      líneas, barra de progreso y × para olvidar; al tocarlo reabre la
+      galería en esa página (saltando de bloque si hace falta).
+      Selección de página en la tira y salto desde su barra táctil.
+      Enlaces de E-Hentai pegados abren la galería directa
+- [x] M37 — remate visual: fundido de página al aparecer (visor y tira),
+      píldora que se desliza en la barra inferior, asa en las hojas y
+      esquinas más suaves

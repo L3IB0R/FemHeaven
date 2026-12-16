@@ -168,6 +168,15 @@ impl Ajuste {
     }
 }
 
+/// Asita de arrastre en la parte de arriba de las hojas: en el móvil
+/// señala que se pueden cerrar deslizando (aquí basta con tocar).
+fn asa(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(36.0, 4.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(r, 2.0, Color32::from_rgb(66, 64, 80));
+    ui.add_space(2.0);
+}
+
 /// Degradado vertical negro (para las barras del visor: se funden con la
 /// imagen en vez de cortarla con un rectángulo plano).
 fn degradado(painter: &egui::Painter, rect: Rect, arriba: u8, abajo: u8) {
@@ -477,10 +486,31 @@ impl FemApp {
             .fill(Color32::from_rgb(18, 17, 24))
             .inner_margin(egui::Margin::symmetric(4, 4))
             .show(ui, |ui| {
+                let base = ui.max_rect();
+                let w = (base.width() - 8.0) / 5.0;
+                let alto = NAV_H - 10.0;
+                // Píldora que se desliza al cambiar de sección en vez de
+                // saltar de golpe.
+                let objetivo = match self.movil.sec {
+                    Sec::Feed => 0.0,
+                    Sec::Buscar => 1.0,
+                    Sec::Favoritas => 2.0,
+                    Sec::Colecciones => 3.0,
+                    Sec::Perfil => 4.0,
+                } * w;
+                let x = ui.ctx().animate_value_with_time(
+                    egui::Id::unique("fh_nav_pill"),
+                    objetivo,
+                    0.16,
+                );
+                let pildora = Rect::from_min_size(
+                    Pos2::new(base.left() + 4.0 + x, base.top() + 5.0),
+                    Vec2::new(w - 6.0, alto),
+                );
+                ui.painter()
+                    .rect_filled(pildora, 13.0, accent.gamma_multiply(0.16));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    let w = ui.available_width() / 5.0;
-                    let alto = NAV_H - 10.0;
                     let actual = self.movil.sec;
                     for sec in [
                         Sec::Feed,
@@ -497,13 +527,6 @@ impl FemApp {
                         } else {
                             Color32::from_rgb(150, 148, 165)
                         };
-                        if activo {
-                            ui.painter().rect_filled(
-                                rect.shrink(3.0),
-                                12.0,
-                                accent.gamma_multiply(0.16),
-                            );
-                        }
                         ui.painter().text(
                             rect.center() - Vec2::new(0.0, 10.0),
                             Align2::CENTER_CENTER,
@@ -1757,11 +1780,18 @@ impl FemApp {
                 let s = fit * frame;
                 let size = Vec2::new(w * s, h * s);
                 let r = Rect::from_center_size(area.center() + self.pan, size);
+                // Fundido corto al aparecer cada página (la textura es
+                // nueva, así que la animación arranca en 0).
+                let alfa = ui.ctx().animate_value_with_time(
+                    egui::Id::unique(("fh_fade", p.fuente.label(), p.id, self.eh_idx)),
+                    1.0,
+                    0.22,
+                );
                 ui.painter().image(
                     t.handle.id(),
                     r,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
+                    Color32::from_white_alpha((alfa.clamp(0.0, 1.0) * 255.0) as u8),
                 );
             }
         } else if self.full_loading {
@@ -1980,11 +2010,16 @@ impl FemApp {
                     }
                     match cache.get(&i) {
                         Some((id, _, _)) => {
+                            let alfa = ui.ctx().animate_value_with_time(
+                                egui::Id::unique(("fh_fade_t", p.id, i)),
+                                1.0,
+                                0.20,
+                            );
                             ui.painter().image(
                                 *id,
                                 rect,
                                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
+                                Color32::from_white_alpha((alfa.clamp(0.0, 1.0) * 255.0) as u8),
                             );
                         }
                         None => {
@@ -2330,11 +2365,12 @@ impl FemApp {
             .frame(
                 egui::Frame::new()
                     .fill(Color32::from_rgb(28, 27, 38))
-                    .corner_radius(18.0)
+                    .corner_radius(22.0)
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(&ctx, |ui| {
                 ui.set_width(300.0);
+                asa(ui);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("#{}", p.id)).size(16.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -2482,11 +2518,12 @@ impl FemApp {
             .frame(
                 egui::Frame::new()
                     .fill(Color32::from_rgb(28, 27, 38))
-                    .corner_radius(18.0)
+                    .corner_radius(22.0)
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(&ctx, |ui| {
                 ui.set_width(310.0);
+                asa(ui);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("📚  #{}", p.id)).size(16.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
