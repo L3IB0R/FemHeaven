@@ -208,6 +208,69 @@ pub fn cache_dir() -> PathBuf {
     crate::paths::cache_root()
 }
 
+/// Tope de la caché de miniaturas y listados: 800 MB. Al arrancar se
+/// borra lo más antiguo hasta bajar de ahí (el móvil no se llena solo).
+pub const CACHE_MAX: u64 = 800 * 1024 * 1024;
+
+/// Archivos de la caché con su fecha y tamaño.
+fn cache_archivos() -> Vec<(PathBuf, std::time::SystemTime, u64)> {
+    let Ok(rd) = std::fs::read_dir(cache_dir()) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((
+                e.path(),
+                m.modified().unwrap_or(std::time::UNIX_EPOCH),
+                m.len(),
+            ))
+        })
+        .collect()
+}
+
+/// Cuánto ocupa la caché (bytes).
+pub fn cache_bytes() -> u64 {
+    cache_archivos().iter().map(|(_, _, n)| *n).sum()
+}
+
+/// Borra lo más antiguo hasta que la caché quepa en `max`.
+/// Devuelve los bytes liberados.
+pub fn podar_cache(max: u64) -> u64 {
+    let mut archivos = cache_archivos();
+    let mut total: u64 = archivos.iter().map(|(_, _, n)| *n).sum();
+    if total <= max {
+        return 0;
+    }
+    archivos.sort_by_key(|(_, t, _)| *t);
+    let mut liberado = 0;
+    for (path, _, n) in archivos {
+        if total <= max {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(n);
+            liberado += n;
+        }
+    }
+    liberado
+}
+
+/// Vacía la caché entera. Devuelve los bytes liberados.
+pub fn vaciar_cache() -> u64 {
+    let archivos = cache_archivos();
+    let mut liberado = 0;
+    for (path, _, n) in archivos {
+        if std::fs::remove_file(&path).is_ok() {
+            liberado += n;
+        }
+    }
+    liberado
+}
+
 pub fn fnv64(url: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in url.as_bytes() {

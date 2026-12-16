@@ -6,7 +6,7 @@
 //! publica en `ndk-context`, así que no hace falta tocar Java.
 
 use anyhow::{Result, anyhow, bail};
-use jni::objects::{JObject, JValue};
+use jni::objects::{JObject, JObjectArray, JString, JValue};
 use jni::{JNIEnv, JavaVM};
 
 /// Ejecuta `f` con un `JNIEnv` adjunto al hilo actual y la actividad.
@@ -64,8 +64,9 @@ fn cv_texto(env: &mut JNIEnv, cv: &JObject, clave: &str, valor: &str) -> Result<
     Ok(())
 }
 
-/// Escribe `bytes` en la Galería y devuelve el `content://` URI creado.
-fn insertar_uri(bytes: &[u8], base: &str) -> Result<String> {
+/// Escribe `bytes` en la Galería y devuelve el `content://` URI creado y
+/// si ya existía un archivo con ese nombre (entonces no se duplica).
+fn insertar_uri(bytes: &[u8], base: &str) -> Result<(String, bool)> {
     let (mime, nombre, carpeta) = destino(bytes, base)?;
     let video = es_video(bytes);
     let datos = bytes.to_vec();
@@ -81,11 +82,6 @@ fn insertar_uri(bytes: &[u8], base: &str) -> Result<String> {
             )?
             .l()?;
 
-        let cv = env.new_object("android/content/ContentValues", "()V", &[])?;
-        cv_texto(env, &cv, "_display_name", &nombre_j)?;
-        cv_texto(env, &cv, "mime_type", mime)?;
-        cv_texto(env, &cv, "relative_path", carpeta)?;
-
         let clase = env.find_class(if video {
             "android/provider/MediaStore$Video$Media"
         } else {
@@ -94,6 +90,23 @@ fn insertar_uri(bytes: &[u8], base: &str) -> Result<String> {
         let coleccion = env
             .get_static_field(&clase, "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;")?
             .l()?;
+
+        // ¿Ya está en la Galería con ese mismo nombre? Entonces se devuelve
+        // su URI en vez de crear un « (1)» cada vez que se reanuda.
+        if let Some(id) = buscar_id(env, &resolver, &coleccion, &nombre_j)? {
+            let uri = uri_de_id(env, &coleccion, id)?;
+            let texto = env
+                .call_method(&uri, "toString", "()Ljava/lang/String;", &[])?
+                .l()?;
+            let texto: JString = texto.into();
+            let texto = String::from(env.get_string(&texto)?);
+            return Ok((texto, true));
+        }
+
+        let cv = env.new_object("android/content/ContentValues", "()V", &[])?;
+        cv_texto(env, &cv, "_display_name", &nombre_j)?;
+        cv_texto(env, &cv, "mime_type", mime)?;
+        cv_texto(env, &cv, "relative_path", carpeta)?;
 
         let uri = env
             .call_method(
@@ -126,9 +139,150 @@ fn insertar_uri(bytes: &[u8], base: &str) -> Result<String> {
         let texto = env
             .call_method(&uri, "toString", "()Ljava/lang/String;", &[])?
             .l()?;
-        let texto: jni::objects::JString = texto.into();
-        let texto = env.get_string(&texto)?;
-        Ok(String::from(texto))
+        let texto: JString = texto.into();
+        let texto = String::from(env.get_string(&texto)?);
+        Ok((texto, false))
+    })
+}
+
+/// Crea un `String[]` de Java con estos textos.
+fn array_strings<'local>(env: &mut JNIEnv<'local>, vals: &[&str]) -> Result<JObject<'local>> {
+    let arr: JObjectArray =
+        env.new_object_array(vals.len() as i32, "java/lang/String", JObject::null())?;
+    for (i, v) in vals.iter().enumerate() {
+        let s = env.new_string(v)?;
+        env.set_object_array_element(&arr, i as i32, JObject::from(s))?;
+    }
+    Ok(arr.into())
+}
+
+/// `content://…/id` para un `_id` de MediaStore.
+fn uri_de_id<'local>(
+    env: &mut JNIEnv<'local>,
+    coleccion: &JObject<'local>,
+    id: i64,
+) -> Result<JObject<'local>> {
+    Ok(env
+        .call_static_method(
+            "android/content/ContentUris",
+            "withAppendedId",
+            "(Landroid/net/Uri;J)Landroid/net/Uri;",
+            &[JValue::Object(coleccion), JValue::Long(id)],
+        )?
+        .l()?)
+}
+
+/// Busca en MediaStore un archivo con ese `_display_name` exacto.
+fn buscar_id(
+    env: &mut JNIEnv,
+    resolver: &JObject,
+    coleccion: &JObject,
+    nombre: &str,
+) -> Result<Option<i64>> {
+    let proyeccion = array_strings(env, &["_id"])?;
+    let seleccion = env.new_string("_display_name = ?")?;
+    let args = array_strings(env, &[nombre])?;
+    let nulo = JObject::null();
+    let cursor = env
+        .call_method(
+            resolver,
+            "query",
+            "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+            &[
+                JValue::Object(coleccion),
+                JValue::Object(&proyeccion),
+                JValue::Object(&seleccion),
+                JValue::Object(&args),
+                JValue::Object(&nulo),
+            ],
+        )?
+        .l()?;
+    if cursor.is_null() {
+        return Ok(None);
+    }
+    let hay = env.call_method(&cursor, "moveToFirst", "()Z", &[])?.z()?;
+    let id = if hay {
+        Some(
+            env.call_method(&cursor, "getLong", "(I)J", &[JValue::Int(0)])?
+                .j()?,
+        )
+    } else {
+        None
+    };
+    env.call_method(&cursor, "close", "()V", &[])?;
+    Ok(id)
+}
+
+/// Nombres (sin extensión) de todo lo que FemHeaven ya guardó en la
+/// Galería del teléfono. Permite reanudar descargas sin duplicar.
+pub fn nombres_en_galeria() -> Result<std::collections::HashSet<String>> {
+    con_actividad(|env, actividad| {
+        let resolver = env
+            .call_method(
+                actividad,
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )?
+            .l()?;
+        let mut set = std::collections::HashSet::new();
+        let nulo = JObject::null();
+        for (clase, carpeta) in [
+            (
+                "android/provider/MediaStore$Images$Media",
+                "Pictures/FemHeaven",
+            ),
+            (
+                "android/provider/MediaStore$Video$Media",
+                "Movies/FemHeaven",
+            ),
+        ] {
+            let clase = env.find_class(clase)?;
+            let coleccion = env
+                .get_static_field(&clase, "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;")?
+                .l()?;
+            let proyeccion = array_strings(env, &["_display_name"])?;
+            let seleccion = env.new_string("relative_path LIKE ?")?;
+            let patron = format!("{carpeta}%");
+            let args = array_strings(env, &[&patron])?;
+            let cursor = env
+                .call_method(
+                    &resolver,
+                    "query",
+                    "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+                    &[
+                        JValue::Object(&coleccion),
+                        JValue::Object(&proyeccion),
+                        JValue::Object(&seleccion),
+                        JValue::Object(&args),
+                        JValue::Object(&nulo),
+                    ],
+                )?
+                .l()?;
+            if cursor.is_null() {
+                continue;
+            }
+            while env.call_method(&cursor, "moveToNext", "()Z", &[])?.z()? {
+                let texto = env
+                    .call_method(
+                        &cursor,
+                        "getString",
+                        "(I)Ljava/lang/String;",
+                        &[JValue::Int(0)],
+                    )?
+                    .l()?;
+                if texto.is_null() {
+                    continue;
+                }
+                let texto: JString = texto.into();
+                let texto = String::from(env.get_string(&texto)?);
+                if let Some((base, _)) = texto.rsplit_once('.') {
+                    set.insert(base.to_string());
+                }
+            }
+            env.call_method(&cursor, "close", "()V", &[])?;
+        }
+        Ok(set)
     })
 }
 
@@ -137,15 +291,19 @@ fn insertar_uri(bytes: &[u8], base: &str) -> Result<String> {
 /// que se muestra en la barra de estado.
 pub fn guardar_en_galeria(bytes: &[u8], base: &str) -> Result<String> {
     let (_, nombre, carpeta) = destino(bytes, base)?;
-    insertar_uri(bytes, base)?;
-    Ok(format!("guardada en la Galería: {carpeta}/{nombre}"))
+    let (_, ya) = insertar_uri(bytes, base)?;
+    if ya {
+        Ok(format!("ya estaba en la Galería: {carpeta}/{nombre}"))
+    } else {
+        Ok(format!("guardada en la Galería: {carpeta}/{nombre}"))
+    }
 }
 
 /// Guarda el vídeo en la Galería y lo abre desde ahí con el reproductor
 /// del sistema. Se descarga antes porque varios CDN (Danbooru) rechazan
 /// la petición del reproductor externo, pero aceptan la nuestra.
 pub fn guardar_y_abrir(bytes: &[u8], base: &str) -> Result<String> {
-    let uri = insertar_uri(bytes, base)?;
+    let (uri, _) = insertar_uri(bytes, base)?;
     abrir_enlace(&uri, "video/*")?;
     Ok(uri)
 }

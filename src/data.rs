@@ -259,6 +259,41 @@ pub struct Coleccion {
     pub items: Vec<(Source, u64)>,
 }
 
+/// Galería que se estaba leyendo: alimenta el «seguir leyendo» del Feed y
+/// conserva la página al cerrar la app.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Progreso {
+    pub fuente: Source,
+    pub id: u64,
+    pub titulo: String,
+    pub url: String,
+    pub thumb: String,
+    /// Página por la que se iba (0-based).
+    pub pagina: usize,
+    /// Total de páginas si se conocía.
+    pub total: Option<usize>,
+    /// Unix de la última vez que se leyó.
+    pub ts: i64,
+}
+
+impl Progreso {
+    /// Reconstruye la tarjeta mínima con la que reabrir la galería.
+    pub fn a_post(&self) -> crate::booru::Post {
+        crate::booru::Post {
+            id: self.id,
+            fuente: self.fuente,
+            tags: self.titulo.clone(),
+            score: 0,
+            thumb: self.thumb.clone(),
+            view: self.url.clone(),
+            full: String::new(),
+            width: 0,
+            height: 0,
+            is_video: false,
+        }
+    }
+}
+
 /// Casa de datos: carga, guarda y expone las carpetas.
 pub struct Store {
     pub dir: PathBuf,
@@ -266,6 +301,7 @@ pub struct Store {
     pub favoritas: Vec<Favorita>,
     pub historial: Vec<String>,
     pub colecciones: Vec<Coleccion>,
+    pub lecturas: Vec<Progreso>,
 }
 
 impl Store {
@@ -278,6 +314,7 @@ impl Store {
         let fav_path = dir.join("favoritas.json");
         let hist_path = dir.join("historial.json");
         let col_path = dir.join("colecciones.json");
+        let lec_path = dir.join("lecturas.json");
 
         let mut perfil: Perfil = read_json(&perfil_path).unwrap_or_default();
         let mut favoritas: Vec<Favorita> = read_json(&fav_path).unwrap_or_default();
@@ -285,6 +322,7 @@ impl Store {
         favoritas.retain(|f| !f.archivo.is_empty());
         let historial: Vec<String> = read_json(&hist_path).unwrap_or_default();
         let colecciones: Vec<Coleccion> = read_json(&col_path).unwrap_or_default();
+        let lecturas: Vec<Progreso> = read_json(&lec_path).unwrap_or_default();
 
         if perfil.stats.desde == 0 {
             perfil.stats.desde = std::time::SystemTime::now()
@@ -306,6 +344,9 @@ impl Store {
         if !col_path.exists() {
             let _ = write_json(&col_path, &colecciones);
         }
+        if !lec_path.exists() {
+            let _ = write_json(&lec_path, &lecturas);
+        }
 
         Self {
             dir,
@@ -313,6 +354,7 @@ impl Store {
             favoritas,
             historial,
             colecciones,
+            lecturas,
         }
     }
 
@@ -330,6 +372,29 @@ impl Store {
 
     pub fn save_colecciones(&self) {
         let _ = write_json(&self.dir.join("colecciones.json"), &self.colecciones);
+    }
+
+    pub fn save_lecturas(&self) {
+        let _ = write_json(&self.dir.join("lecturas.json"), &self.lecturas);
+    }
+
+    // ---------- seguir leyendo ----------
+
+    /// Anota (o actualiza) la galería que se está leyendo. Las más
+    /// recientes quedan primero y solo se conservan 30.
+    pub fn registrar_lectura(&mut self, p: &Progreso) {
+        self.lecturas
+            .retain(|x| !(x.fuente == p.fuente && x.id == p.id));
+        self.lecturas.insert(0, p.clone());
+        self.lecturas.truncate(30);
+        self.save_lecturas();
+    }
+
+    /// Quita una galería de «seguir leyendo».
+    pub fn olvidar_lectura(&mut self, fuente: Source, id: u64) {
+        self.lecturas
+            .retain(|x| !(x.fuente == fuente && x.id == id));
+        self.save_lecturas();
     }
 
     // ---------- colecciones ----------

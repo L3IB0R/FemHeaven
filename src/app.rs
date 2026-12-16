@@ -378,6 +378,9 @@ pub struct FemApp {
     suggest_seq: u64,
 
     view_idx: Option<usize>,
+    /// Post abierto «suelto» (desde un enlace pegado): la lista activa
+    /// pasa a ser solo él mientras el visor esté abierto.
+    suelto: Option<Post>,
     zoom: f32,
     pan: Vec2,
     full: Option<Tex>,
@@ -390,6 +393,14 @@ pub struct FemApp {
     eh_url: String,
     /// Índice de página dentro de la galería.
     eh_idx: usize,
+    /// Página a la que saltar cuando llegue el primer bloque (continuar
+    /// leyendo). Se consume una sola vez.
+    eh_salto: Option<usize>,
+    /// Página pedida que aún no tiene URL conocida: se espera al bloque.
+    eh_destino: Option<usize>,
+    /// Última página anotada en «seguir leyendo» (para no reescribir el
+    /// JSON a cada fotograma).
+    progreso_pag: Option<usize>,
     /// Total de imágenes de la galería (si se conoce).
     eh_total: Option<usize>,
     /// Puede haber más bloques de páginas por cargar.
@@ -419,6 +430,14 @@ pub struct FemApp {
     /// Última página vista de cada galería (id → índice 0-based): el 💾
     /// de la tarjeta guarda ESA página, no la portada.
     eh_ultima: HashMap<u64, usize>,
+    /// Contador de aperturas de galería para la tira: cada apertura usa
+    /// un `id_salt` nuevo, así el scroll no hereda la posición vieja.
+    #[cfg(target_os = "android")]
+    tira_gen: u32,
+    /// Nombres ya guardados en la Galería del teléfono (Android). Se
+    /// carga una vez por tanda para reanudar sin duplicar archivos.
+    #[cfg(target_os = "android")]
+    guardadas_android: Option<HashSet<String>>,
     /// Último estado de foco visto (traza FH_DEBUG).
     foco_antes: Option<bool>,
     /// Reproductor interno: el vídeo se ve DENTRO de la app.
@@ -444,6 +463,28 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Si el texto pegado es un enlace de galería de E-Hentai/ExHentai,
+/// devuelve (id, url limpia sin parámetros).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn enlace_eh(texto: &str) -> Option<(u64, String)> {
+    let t = texto.trim();
+    if !(t.contains("e-hentai.org") || t.contains("exhentai.org")) {
+        return None;
+    }
+    let resto = t.split("/g/").nth(1)?;
+    let id: String = resto.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if id.is_empty() {
+        return None;
+    }
+    let url = t
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(t)
+        .trim_end_matches('/')
+        .to_string();
+    Some((id.parse().ok()?, url))
 }
 
 /// Segundos → `mm:ss` (para los tiempos del reproductor).
@@ -501,6 +542,13 @@ impl FemApp {
         let bg = bg_of(&store.perfil.fondo);
         apply_theme(&cc.egui_ctx, accent, bg);
 
+        // La caché de miniaturas/listados no crece sin freno: al arrancar
+        // se borra lo más antiguo hasta bajar del tope (en un hilo, para
+        // no retrasar el splash).
+        std::thread::spawn(|| {
+            jobs::podar_cache(jobs::CACHE_MAX);
+        });
+
         let mut app = Self {
             ctx,
             agent,
@@ -539,6 +587,7 @@ impl FemApp {
             accent,
             bg,
             view_idx: None,
+            suelto: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
             full: None,
@@ -548,6 +597,9 @@ impl FemApp {
             eh_urls: Vec::new(),
             eh_url: String::new(),
             eh_idx: 0,
+            eh_salto: None,
+            eh_destino: None,
+            progreso_pag: None,
             eh_total: None,
             eh_mas: false,
             eh_bloque: 0,
@@ -560,6 +612,10 @@ impl FemApp {
             eh_bajar: None,
             eh_guardar: None,
             eh_ultima: HashMap::new(),
+            #[cfg(target_os = "android")]
+            tira_gen: 0,
+            #[cfg(target_os = "android")]
+            guardadas_android: None,
             foco_antes: None,
             video: None,
             menu_video: false,
@@ -605,6 +661,10 @@ impl FemApp {
 
     /// Carga el feed personalizado: gustos + artistas, mezclados en ronda.
     fn start_feed(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            self.movil.grid_gen += 1;
+        }
         let mut tags: Vec<String> = self
             .store
             .perfil
@@ -650,6 +710,10 @@ impl FemApp {
 
     /// Búsqueda iniciada por la usuaria: además se anota en el historial.
     fn user_search(&mut self, page: usize) {
+        #[cfg(target_os = "android")]
+        {
+            self.movil.grid_gen += 1;
+        }
         let tags = self.tags.trim().to_string();
         self.store.push_historial(&tags);
         self.store.perfil.stats.busquedas += 1;
@@ -841,18 +905,46 @@ impl FemApp {
                             self.full_loading = false;
                             self.status = format!("galería #{id} vacía");
                         } else {
-                            self.eh_idx = 0;
+                            // «Continuar leyendo»: se abre por la página que
+                            // se estaba leyendo, no por la portada. Si aún
+                            // no está en este bloque, se espera a los demás.
+                            let salto = self.eh_salto.take().unwrap_or(0);
+                            if salto >= self.eh_urls.len() && self.eh_mas {
+                                self.eh_destino = Some(salto);
+                                self.eh_idx = self.eh_urls.len() - 1;
+                            } else {
+                                self.eh_idx = salto.min(self.eh_urls.len() - 1);
+                            }
                             self.cargar_pagina_eh();
+                            if self.eh_destino.is_some() {
+                                self.eh_pedir_bloque();
+                            }
                         }
                     } else if urls.is_empty() {
                         // No hay más páginas: fin de la galería.
                         self.eh_pendiente = false;
                         self.full_loading = false;
+                        self.eh_mas = false;
+                        self.eh_destino = None;
                         self.status = "fin de la galería".into();
                     } else {
                         let base = self.eh_urls.len();
                         self.eh_urls.extend(urls);
-                        if self.eh_pendiente {
+                        if let Some(destino) = self.eh_destino {
+                            // El salto pedido ya tiene URL: se va allí.
+                            if destino < self.eh_urls.len() {
+                                self.eh_destino = None;
+                                self.eh_idx = destino;
+                                #[cfg(target_os = "android")]
+                                if self.tira_activa() {
+                                    self.movil.tira_salto = Some(destino);
+                                }
+                                self.cargar_pagina_eh();
+                            } else {
+                                // Todavía no: otro bloque más.
+                                self.eh_pedir_bloque();
+                            }
+                        } else if self.eh_pendiente {
                             self.eh_pendiente = false;
                             self.eh_idx = base;
                             self.cargar_pagina_eh();
@@ -882,6 +974,10 @@ impl FemApp {
                         }
                     }
                     self.eh_bloque_pidiendo = false;
+                    if self.eh_destino.take().is_some() {
+                        // Se esperaba un bloque para saltar de página.
+                        self.status = format!("no pude llegar a esa página: {msg}");
+                    }
                     if self.eh_pendiente {
                         // El usuario esperaba ese bloque para avanzar.
                         self.eh_pendiente = false;
@@ -1076,6 +1172,9 @@ impl FemApp {
     // ---------- favoritas ----------
 
     fn active_list(&self) -> &[Post] {
+        if let Some(p) = &self.suelto {
+            return std::slice::from_ref(p);
+        }
         match self.tab {
             Tab::Favoritas => &self.fav_posts,
             Tab::Feed => &self.feed_posts,
@@ -1121,11 +1220,42 @@ impl FemApp {
     }
 
     fn ensure_fav_thumbs(&mut self) {
-        let thumbs: Vec<(Source, u64, String)> = self
+        let todos: Vec<(Source, u64, String)> = self
             .fav_posts
             .iter()
-            .filter(|p| !p.thumb.is_empty() && !self.thumbs.contains_key(&(p.fuente, p.id)))
             .map(|p| (p.fuente, p.id, p.thumb.clone()))
+            .collect();
+        self.ensure_thumbs(todos);
+    }
+
+    /// Miniaturas de las galerías de «seguir leyendo». Solo se piden cuando
+    /// la firma (qué galerías hay) cambia, para no repintar en cada frame.
+    #[cfg(target_os = "android")]
+    fn ensure_lecturas_thumbs(&mut self) {
+        let firma: String = self
+            .store
+            .lecturas
+            .iter()
+            .map(|l| format!("{}:{};", l.fuente.label(), l.id))
+            .collect();
+        if firma == self.movil.progreso_firma {
+            return;
+        }
+        self.movil.progreso_firma = firma;
+        let pendientes: Vec<(Source, u64, String)> = self
+            .store
+            .lecturas
+            .iter()
+            .map(|l| (l.fuente, l.id, l.thumb.clone()))
+            .collect();
+        self.ensure_thumbs(pendientes);
+    }
+
+    /// Pide en un hilo las miniaturas de esta lista que aún no estén.
+    fn ensure_thumbs(&mut self, todos: Vec<(Source, u64, String)>) {
+        let thumbs: Vec<(Source, u64, String)> = todos
+            .into_iter()
+            .filter(|(f, id, t)| !t.is_empty() && !self.thumbs.contains_key(&(*f, *id)))
             .collect();
         if thumbs.is_empty() {
             return;
@@ -1139,6 +1269,89 @@ impl FemApp {
             self.thumb_gen,
         );
         std::thread::spawn(move || jobs::thumb_batch(ctx, agent, live, tx, thumb_gen, thumbs));
+    }
+
+    /// «Seguir leyendo»: reabre la galería por la página en la que se dejó,
+    /// como tarjeta suelta (no toca el feed ni las búsquedas).
+    #[cfg(target_os = "android")]
+    fn abrir_lectura(&mut self, l: &data::Progreso) {
+        let l = l.clone();
+        let p = l.a_post();
+        self.movil.hoja = None;
+        self.movil.barras = true;
+        self.movil.tira_sel = None;
+        self.movil.tira_salto = None;
+        self.suelto = Some(p);
+        self.show_post(0);
+        if self.eh_clave == Some(l.id) {
+            // `eh_abrir` limpia el salto: se anota justo después para que
+            // el primer bloque se abra en la página correcta.
+            self.eh_salto = Some(l.pagina);
+            if self.tira_activa() {
+                self.movil.tira_salto = Some(l.pagina);
+            }
+        }
+    }
+
+    /// Abre directamente una galería pegada como enlace, como tarjeta
+    /// suelta (sin pasar por búsqueda).
+    #[cfg(target_os = "android")]
+    fn abrir_enlace(&mut self) {
+        let Some((id, url)) = enlace_eh(&self.tags) else {
+            return;
+        };
+        let p = Post {
+            id,
+            fuente: Source::EHentai,
+            tags: "galería desde enlace".into(),
+            score: 0,
+            thumb: String::new(),
+            view: url,
+            full: String::new(),
+            width: 0,
+            height: 0,
+            is_video: false,
+        };
+        self.movil.hoja = None;
+        self.movil.barras = true;
+        self.movil.tira_sel = None;
+        self.movil.tira_salto = None;
+        self.suelto = Some(p);
+        self.tags.clear();
+        self.show_post(0);
+    }
+
+    /// Añade `p` a favoritas si no lo estaba (las colecciones temáticas
+    /// viven dentro de favoritas). La descarga va en segundo plano.
+    #[cfg(target_os = "android")]
+    fn favoritear(&mut self, p: &Post) {
+        if self.store.find_favorita(p.fuente, p.id).is_some() {
+            return;
+        }
+        let fav = data::Favorita {
+            id: p.id,
+            fuente: p.fuente,
+            tags: p.tags.clone(),
+            score: p.score,
+            thumb: p.thumb.clone(),
+            view: p.view.clone(),
+            full: p.full.clone(),
+            width: p.width,
+            height: p.height,
+            is_video: p.is_video,
+            archivo: String::new(),
+            fecha: now_secs(),
+        };
+        self.store.add_favorita(fav);
+        let base = self.file_base(p);
+        if !p.save_url().is_empty() {
+            let _ = self.tx_view.send(ViewJob::Fav {
+                id: p.id,
+                fuente: p.fuente,
+                url: p.save_url().to_string(),
+                base,
+            });
+        }
     }
 
     /// Alterna la favorita en la posición `idx` de la lista activa.
@@ -1363,6 +1576,9 @@ impl FemApp {
         self.menu_video = false;
         self.eh_urls.clear();
         self.eh_idx = 0;
+        self.eh_salto = None;
+        self.eh_destino = None;
+        self.progreso_pag = None;
         self.eh_total = None;
         self.eh_mas = true;
         self.eh_bloque = 1;
@@ -1372,6 +1588,14 @@ impl FemApp {
         self.eh_pidiendo.clear();
         self.eh_bloque_pidiendo = false;
         self.eh_clave = Some(p.id);
+        #[cfg(target_os = "android")]
+        {
+            self.tira_gen = self.tira_gen.wrapping_add(1);
+            // Al reabrir una galería se retoma por la última página vista.
+            if let Some(&u) = self.eh_ultima.get(&p.id) {
+                self.movil.tira_salto = Some(u);
+            }
+        }
         self.eh_url = p.view.clone();
         self.full = None;
         self.full_bytes = None;
@@ -1387,12 +1611,50 @@ impl FemApp {
         });
     }
 
+    /// Anota en qué página va la galería abierta (alimenta «seguir
+    /// leyendo» y sobrevive a cerrar la app).
+    fn guardar_progreso(&mut self) {
+        let (Some(id), Some(idx)) = (self.eh_clave, self.view_idx) else {
+            return;
+        };
+        if self.eh_urls.is_empty() {
+            return;
+        }
+        if self.progreso_pag == Some(self.eh_idx) {
+            return;
+        }
+        self.progreso_pag = Some(self.eh_idx);
+        let Some(p) = self.active_list().get(idx).cloned() else {
+            return;
+        };
+        let titulo: String = p
+            .tags
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(90)
+            .collect();
+        let prog = data::Progreso {
+            fuente: p.fuente,
+            id,
+            titulo,
+            url: p.view.clone(),
+            thumb: p.thumb.clone(),
+            pagina: self.eh_idx,
+            total: self.eh_total,
+            ts: now_secs(),
+        };
+        self.store.registrar_lectura(&prog);
+    }
+
     /// Descarga la página `eh_idx` de la galería (URL fresca cada vez).
     /// Si ya estaba precargada se pinta al instante, sin tocar la red.
     fn cargar_pagina_eh(&mut self) {
         if self.eh_clave.is_none() {
             return;
         }
+        self.guardar_progreso();
         // La página que se deja atrás se queda en la caché: el ← la
         // volverá a mostrar sin tocar la red.
         if let (Some(prev), Some(tex), Some(bytes)) = (
@@ -1568,6 +1830,11 @@ impl FemApp {
     /// Botón ⤓: baja todas las páginas de la galería abierta; si ya
     /// estaba corriendo, la corta (vuelve a empezar donde estaba).
     fn eh_bajar_toggle(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            // Cada tanda vuelve a mirar la Galería (por si cambió por fuera).
+            self.guardadas_android = None;
+        }
         if let Some(b) = self.eh_bajar.take() {
             if b.hechas > 0 {
                 self.store.save_perfil();
@@ -1616,29 +1883,34 @@ impl FemApp {
             self.eh_bajar = None;
             return;
         };
-        // Salta las que ya están en disco (reanudación) y busca la
-        // próxima que haya que bajar.
-        let pendiente: Option<(usize, String)> = {
-            let Some(b) = self.eh_bajar.as_mut() else {
-                return;
-            };
-            let mut res = None;
-            while b.idx < self.eh_urls.len() {
-                let idx = b.idx;
-                let base = format!("{}-p{:03}", b.base, idx + 1);
-                b.idx += 1;
-                if jobs::ya_guardada(&base) {
+        // Salta las que ya están guardadas (reanudación) y busca la
+        // próxima que haya que bajar. En Android el «ya está» se consulta
+        // a la Galería del teléfono (una sola vez por tanda).
+        let mut idx = self.eh_bajar.as_ref().map(|b| b.idx).unwrap_or(0);
+        let base_gal = self
+            .eh_bajar
+            .as_ref()
+            .map(|b| b.base.clone())
+            .unwrap_or_default();
+        let mut pendiente: Option<(usize, String)> = None;
+        while idx < self.eh_urls.len() {
+            let base = format!("{base_gal}-p{:03}", idx + 1);
+            idx += 1;
+            if self.ya_en_galeria(&base) {
+                if let Some(b) = self.eh_bajar.as_mut() {
                     b.hechas += 1;
-                    if std::env::var_os("FH_DEBUG").is_some() {
-                        eprintln!("[fh] ya en disco: {base}");
-                    }
-                    continue;
                 }
-                res = Some((idx, base));
-                break;
+                if std::env::var_os("FH_DEBUG").is_some() {
+                    eprintln!("[fh] ya guardada: {base}");
+                }
+                continue;
             }
-            res
-        };
+            pendiente = Some((idx - 1, base));
+            break;
+        }
+        if let Some(b) = self.eh_bajar.as_mut() {
+            b.idx = idx;
+        }
         let Some((idx, base)) = pendiente else {
             // No quedan URLs conocidas: ¿faltan bloques o se acabó?
             if !self.eh_mas {
@@ -1763,13 +2035,75 @@ impl FemApp {
         self.show_post(next);
     }
 
+    /// Salta a una página concreta de la galería (barra de progreso del
+    /// visor y de la tira). Si aún no se conocen las URLs de esa página,
+    /// se pide el siguiente bloque y el salto queda en espera.
+    #[cfg(target_os = "android")]
+    fn ir_a_pagina(&mut self, pag: usize) {
+        let total = self.eh_total.unwrap_or(self.eh_urls.len()).max(1);
+        let mut pag = pag.min(total - 1);
+        if pag >= self.eh_urls.len() {
+            if !self.eh_mas {
+                pag = self.eh_urls.len().saturating_sub(1);
+            } else {
+                self.eh_destino = Some(pag);
+                self.status = format!("buscando la página {}…", pag + 1);
+                self.eh_pedir_bloque();
+                return;
+            }
+        }
+        self.eh_idx = pag;
+        self.movil.tira_sel = None;
+        if self.tira_activa() {
+            self.movil.tira_salto = Some(pag);
+            if let Some(id) = self.eh_clave
+                && !self.eh_cache.contains_key(&pag)
+                && self.eh_pidiendo.insert(pag)
+                && let Some(url) = self.eh_urls.get(pag).cloned()
+            {
+                let _ = self.tx_view.send(ViewJob::EhImagen {
+                    gen_id: self.gen_id,
+                    id,
+                    idx: pag,
+                    url,
+                });
+            }
+            self.guardar_progreso();
+            return;
+        }
+        self.cargar_pagina_eh();
+    }
+
+    /// Pide el siguiente bloque de URLs de la galería abierta (si no hay
+    /// ya uno en vuelo).
+    fn eh_pedir_bloque(&mut self) {
+        if self.eh_bloque_pidiendo || !self.eh_mas {
+            return;
+        }
+        if let Some(id) = self.eh_clave {
+            self.eh_bloque_pidiendo = true;
+            let _ = self.tx_view.send(ViewJob::EhGaleria {
+                gen_id: self.gen_id,
+                id,
+                url: self.eh_url.clone(),
+                bloque: self.eh_bloque,
+            });
+        }
+    }
+
     fn close_viewer(&mut self) {
         if std::env::var_os("FH_DEBUG").is_some() {
             eprintln!("[fh] visor cerrado");
         }
+        // Última página leída, antes de soltar la galería.
+        self.guardar_progreso();
         self.detener_video();
         self.menu_video = false;
         self.view_idx = None;
+        self.suelto = None;
+        self.eh_salto = None;
+        self.eh_destino = None;
+        self.progreso_pag = None;
         self.full = None;
         self.full_bytes = None;
         self.full_id = None;
@@ -1936,6 +2270,35 @@ impl FemApp {
     }
 
     // ---------- guardado ----------
+
+    /// ¿Está ya `base` en la Galería del teléfono? En Android se consulta
+    /// una sola vez por tanda (la respuesta se cachea); en escritorio,
+    /// directamente en `descargas/`.
+    fn ya_en_galeria(&mut self, base: &str) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            if self.guardadas_android.is_none() {
+                match crate::android::nombres_en_galeria() {
+                    Ok(set) => self.guardadas_android = Some(set),
+                    Err(e) => {
+                        if std::env::var_os("FH_DEBUG").is_some() {
+                            eprintln!("[fh] no pude mirar la Galería: {e:#}");
+                        }
+                        // Mejor duplicar que no dejar bajar nada.
+                        self.guardadas_android = Some(HashSet::new());
+                        return false;
+                    }
+                }
+            }
+            self.guardadas_android
+                .as_ref()
+                .is_some_and(|s| s.contains(base))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            jobs::ya_guardada(base)
+        }
+    }
 
     fn file_base(&self, p: &Post) -> String {
         let src = p.fuente.label().to_ascii_lowercase().replace('.', "");
@@ -4110,14 +4473,21 @@ fn paint_cell(
             );
         }
         _ => {
-            let ph = if p.is_video { "[ video ]" } else { "…" };
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                ph,
-                FontId::proportional(18.0),
-                Color32::from_rgb(85, 85, 95),
-            );
+            // Esqueleto: un latido suave mientras llega la miniatura.
+            let t = ui.ctx().input(|i| i.time) as f32;
+            let pulso = 0.5 + 0.5 * (t * 2.2).sin();
+            let capa = Color32::from_rgb(33, 31, 44).gamma_multiply(0.35 + 0.5 * pulso);
+            painter.rect_filled(rect.shrink(1.0), 6.0, capa);
+            if p.is_video {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "[ video ]",
+                    FontId::proportional(13.0),
+                    Color32::from_rgb(120, 118, 138),
+                );
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
     }
     if is_fav {

@@ -18,6 +18,24 @@ use crate::data::Lectura;
 const NAV_H: f32 = 66.0;
 const HDR_H: f32 = 108.0;
 const TOQUE: f32 = 48.0;
+/// Ancho (desde el borde izquierdo) en el que empieza el gesto de «atrás».
+const EDGE_ATRAS: f32 = 26.0;
+
+/// Colores de acento que se pueden elegir en el perfil.
+const ACENTOS: [(&str, &str); 6] = [
+    ("#FF69B4", "rosa"),
+    ("#B58CFF", "violeta"),
+    ("#6CD8FF", "cian"),
+    ("#7CF0C0", "menta"),
+    ("#FFC46B", "ámbar"),
+    ("#FF7C8A", "coral"),
+];
+/// Fondos disponibles (los mismos que entiende el escritorio).
+const FONDOS: [(&str, &str); 3] = [
+    ("oscuro", "oscuro"),
+    ("medianoche", "medianoche"),
+    ("negro", "negro"),
+];
 
 /// Secciones de la barra inferior.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -78,6 +96,23 @@ pub struct Movil {
     pub hoja: Option<usize>,
     /// Hoja modal de ajustes abierta (selector de una opción del perfil).
     pub ajuste: Option<Ajuste>,
+    /// Generación de la cuadrícula: al buscar o cambiar de feed sube y
+    /// el scroll vuelve arriba (cada sección conserva el suyo).
+    pub grid_gen: u64,
+    /// Origen del dedo para el gesto de «atrás» desde el borde.
+    pub edge_origen: Option<Pos2>,
+    /// Tarjeta cuyas colecciones se están eligiendo (sub-hoja).
+    pub hoja_colec: Option<usize>,
+    /// Borrador de colección dentro de la sub-hoja.
+    pub nueva_colec_hoja: String,
+    /// Página seleccionada en el modo tira (para guardar esa y no la primera).
+    pub tira_sel: Option<usize>,
+    /// Página a la que hay que saltar al abrir la tira (continuar leyendo).
+    pub tira_salto: Option<usize>,
+    /// Tamaño de la caché leído al abrir «datos» (bytes).
+    pub cache_bytes: Option<u64>,
+    /// Firma de las galerías de «seguir leyendo» ya pedidas (miniaturas).
+    pub progreso_firma: String,
     /// Último aviso mostrado y cuándo apareció (para que se desvanezca).
     pub status_visto: String,
     pub status_t0: Option<std::time::Instant>,
@@ -99,6 +134,14 @@ impl Default for Movil {
             pulso_hecho: false,
             hoja: None,
             ajuste: None,
+            grid_gen: 0,
+            edge_origen: None,
+            hoja_colec: None,
+            nueva_colec_hoja: String::new(),
+            tira_sel: None,
+            tira_salto: None,
+            cache_bytes: None,
+            progreso_firma: String::new(),
             status_visto: String::new(),
             status_t0: None,
         }
@@ -123,6 +166,70 @@ impl Ajuste {
             Ajuste::Nombre => "tu nombre",
         }
     }
+}
+
+/// Degradado vertical negro (para las barras del visor: se funden con la
+/// imagen en vez de cortarla con un rectángulo plano).
+fn degradado(painter: &egui::Painter, rect: Rect, arriba: u8, abajo: u8) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(rect.left_top(), Color32::from_black_alpha(arriba));
+    m.colored_vertex(rect.right_top(), Color32::from_black_alpha(arriba));
+    m.colored_vertex(rect.right_bottom(), Color32::from_black_alpha(abajo));
+    m.colored_vertex(rect.left_bottom(), Color32::from_black_alpha(abajo));
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(m));
+}
+
+/// Toca o arrastra sobre la zona de progreso: devuelve la página elegida.
+fn zona_progreso(ui: &egui::Ui, zona: Rect, total: usize) -> Option<usize> {
+    if total == 0 || zona.width() <= 0.0 {
+        return None;
+    }
+    let (clic, abajo, origen, pos) = ui.input(|i| {
+        (
+            i.pointer.primary_clicked(),
+            i.pointer.primary_down(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let dentro = |p: Pos2| zona.contains(p);
+    let activo = clic || (abajo && origen.is_some_and(dentro));
+    let pos = pos.filter(|p| dentro(*p))?;
+    if !activo {
+        return None;
+    }
+    let f = ((pos.x - zona.left()) / zona.width()).clamp(0.0, 1.0);
+    Some(((f * total as f32) as usize).min(total - 1))
+}
+
+/// Corta un título en dos líneas de `max` caracteres, sin partir palabras.
+fn dos_lineas(texto: &str, max: usize) -> (String, String) {
+    let mut l1 = String::new();
+    let mut l2 = String::new();
+    for w in texto.split_whitespace() {
+        if l2.is_empty() && l1.chars().count() + w.chars().count() < max {
+            if !l1.is_empty() {
+                l1.push(' ');
+            }
+            l1.push_str(w);
+        } else if l2.chars().count() + w.chars().count() < max {
+            if !l2.is_empty() {
+                l2.push(' ');
+            }
+            l2.push_str(w);
+        } else {
+            break;
+        }
+    }
+    if l2.is_empty() && texto.chars().count() > max && l1.is_empty() {
+        l1 = texto.chars().take(max).collect();
+    }
+    (l1, l2)
 }
 
 fn chip(ui: &mut egui::Ui, texto: &str, activo: bool, accent: Color32) -> egui::Response {
@@ -244,6 +351,29 @@ impl FemApp {
         self.drain();
         if self.busy || self.full_loading {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+
+        // Atrás: tecla física (winit la mapea a BrowserBack) o gesto desde
+        // el borde izquierdo (el gesto del sistema no llega a la capa nativa).
+        if ui.input(|i| i.key_pressed(Key::BrowserBack)) {
+            self.movil_atras();
+        }
+        let (pressed, released, pos) = ui.input(|i| {
+            (
+                i.pointer.any_pressed(),
+                i.pointer.any_released(),
+                i.pointer.latest_pos(),
+            )
+        });
+        if pressed {
+            self.movil.edge_origen = ui.input(|i| i.pointer.press_origin());
+        }
+        if released && let (Some(o), Some(p)) = (self.movil.edge_origen.take(), pos) {
+            let dx = p.x - o.x;
+            let dy = (p.y - o.y).abs();
+            if o.x <= EDGE_ATRAS && dx >= 90.0 && dx > dy * 1.6 {
+                self.movil_atras();
+            }
         }
         // Mientras hay un dedo apoyado se repinta a menudo: egui solo
         // detecta el «toque largo» si sigue recibiendo fotogramas durante
@@ -429,6 +559,35 @@ impl FemApp {
         }
     }
 
+    /// «Atrás» dentro de la app: cierra lo que esté abierto, de dentro
+    /// hacia fuera. En la raíz (Feed) no hace nada y Android sale solo.
+    fn movil_atras(&mut self) {
+        if let Some(idx) = self.movil.hoja_colec.take() {
+            // De la lista de colecciones se vuelve a la hoja de opciones.
+            self.movil.hoja = Some(idx);
+            return;
+        }
+        if self.movil.hoja.take().is_some() {
+            return;
+        }
+        if self.movil.ajuste.take().is_some() {
+            return;
+        }
+        if self.view_idx.is_some() {
+            self.close_viewer();
+            return;
+        }
+        if self.movil.coleccion.take().is_some() {
+            self.coleccion_activa = None;
+            self.rebuild_fav_posts();
+            self.ensure_fav_thumbs();
+            return;
+        }
+        if self.movil.sec != Sec::Feed {
+            self.movil_ir(Sec::Feed);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Cabecera de búsqueda + chips de fuente
     // ------------------------------------------------------------------
@@ -441,10 +600,15 @@ impl FemApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let mut enter = false;
+                    let es_enlace = super::enlace_eh(&self.tags).is_some();
                     let edit = ui.add_sized(
                         Vec2::new(ui.available_width() - 58.0, 44.0),
                         egui::TextEdit::singleline(&mut self.tags)
-                            .hint_text("buscar tags…")
+                            .hint_text(if es_enlace {
+                                "enlace de E-Hentai: pulsa ↗"
+                            } else {
+                                "buscar tags…"
+                            })
                             .font(FontId::proportional(17.0)),
                     );
                     if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -452,12 +616,17 @@ impl FemApp {
                     }
                     let go = ui.add_sized(
                         Vec2::new(48.0, 44.0),
-                        egui::Button::new(RichText::new("🔍").size(20.0))
-                            .fill(accent.gamma_multiply(0.25))
-                            .stroke(Stroke::new(1.0, accent))
-                            .corner_radius(12.0),
+                        egui::Button::new(
+                            RichText::new(if es_enlace { "↗" } else { "🔍" }).size(20.0),
+                        )
+                        .fill(accent.gamma_multiply(0.25))
+                        .stroke(Stroke::new(1.0, accent))
+                        .corner_radius(12.0),
                     );
-                    if (go.clicked() || enter) && !self.tags.trim().is_empty() {
+                    if (go.clicked() || enter) && es_enlace {
+                        // Un enlace pegado abre esa galería directamente.
+                        self.abrir_enlace();
+                    } else if (go.clicked() || enter) && !self.tags.trim().is_empty() {
                         // Buscar siempre busca el texto escrito: se pasa a la
                         // sección Buscar para que se vean los resultados.
                         self.movil.sec = Sec::Buscar;
@@ -518,11 +687,17 @@ impl FemApp {
         }
 
         let mut abrir: Option<usize> = None;
+        let mut abrio = false;
 
         egui::ScrollArea::vertical()
-            .id_salt("grid")
+            .id_salt(("grid", modo, self.movil.grid_gen))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if modo == Modo::Feed && self.movil_seguir_leyendo(ui) {
+                    // Se abrió una galería: la lista activa ya no es esta.
+                    abrio = true;
+                    return;
+                }
                 ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
                 let inner = ui.available_width();
                 let cols = if inner >= 600.0 { 3 } else { 2 };
@@ -599,13 +774,163 @@ impl FemApp {
                 }
             });
 
+        if abrio {
+            return;
+        }
         if let Some(i) = abrir {
             self.movil_abrir(i);
         }
         // La hoja se repinta cada fotograma mientras esté abierta.
-        if let Some(i) = self.movil.hoja {
+        if let Some(i) = self.movil.hoja_colec {
+            self.movil_hoja_colec(i);
+        } else if let Some(i) = self.movil.hoja {
             self.movil_hoja(i);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // «Seguir leyendo»: carrusel en el Feed
+    // ------------------------------------------------------------------
+
+    /// Carrusel horizontal con las galerías a medio leer. Tocar una la
+    /// reabre por la página exacta; la × la quita de la lista.
+    /// Devuelve `true` si se ha abierto una galería (entonces la
+    /// cuadrícula no debe dibujarse: la lista activa ya es otra).
+    fn movil_seguir_leyendo(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.store.lecturas.is_empty() {
+            return false;
+        }
+        self.ensure_lecturas_thumbs();
+        let accent = self.accent;
+        let lecturas: Vec<crate::data::Progreso> =
+            self.store.lecturas.iter().take(12).cloned().collect();
+        // Se guarda la lectura entera, no su índice: el orden del carrusel
+        // puede cambiar entre el frame que dibuja y el que recibe el toque.
+        let mut abrir: Option<crate::data::Progreso> = None;
+        let mut olvidar: Option<crate::data::Progreso> = None;
+
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("⏵  seguir leyendo")
+                    .size(13.0)
+                    .strong()
+                    .color(Color32::from_rgb(196, 192, 212)),
+            );
+        });
+        ui.add_space(5.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("fh_seguir")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    for l in &lecturas {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(118.0, 178.0), Sense::click());
+                        let p = ui.painter().with_clip_rect(rect);
+                        p.rect_filled(rect, 13.0, Color32::from_rgb(27, 26, 36));
+                        let img = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 112.0));
+                        match self.thumbs.get(&(l.fuente, l.id)) {
+                            Some(t) => {
+                                p.image(
+                                    t.handle.id(),
+                                    img,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            None => {
+                                let t = ui.ctx().input(|i| i.time) as f32;
+                                let pulso = 0.5 + 0.5 * (t * 2.2).sin();
+                                p.rect_filled(
+                                    img,
+                                    0.0,
+                                    Color32::from_rgb(33, 31, 44)
+                                        .gamma_multiply(0.35 + 0.5 * pulso),
+                                );
+                            }
+                        }
+                        // Velo para que el texto no se pelee con la imagen.
+                        p.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(rect.left(), rect.top() + 92.0),
+                                Pos2::new(rect.right(), rect.top() + 112.0),
+                            ),
+                            0.0,
+                            Color32::from_black_alpha(110),
+                        );
+                        let (l1, l2) = dos_lineas(&l.titulo, 19);
+                        let color = Color32::from_rgb(232, 229, 242);
+                        p.text(
+                            Pos2::new(rect.left() + 8.0, rect.top() + 118.0),
+                            Align2::LEFT_TOP,
+                            &l1,
+                            FontId::proportional(11.5),
+                            color,
+                        );
+                        p.text(
+                            Pos2::new(rect.left() + 8.0, rect.top() + 132.0),
+                            Align2::LEFT_TOP,
+                            &l2,
+                            FontId::proportional(11.5),
+                            color,
+                        );
+                        // Progreso y página.
+                        let total = l.total.unwrap_or(0).max(l.pagina + 1);
+                        let frac = ((l.pagina + 1) as f32 / total as f32).clamp(0.0, 1.0);
+                        let linea = Rect::from_min_size(
+                            Pos2::new(rect.left() + 8.0, rect.bottom() - 22.0),
+                            Vec2::new(rect.width() - 16.0, 3.0),
+                        );
+                        p.rect_filled(linea, 2.0, Color32::from_rgb(52, 50, 66));
+                        p.rect_filled(
+                            Rect::from_min_size(linea.min, Vec2::new(linea.width() * frac, 3.0)),
+                            2.0,
+                            accent,
+                        );
+                        p.text(
+                            Pos2::new(rect.left() + 8.0, rect.bottom() - 15.0),
+                            Align2::LEFT_TOP,
+                            format!("pág {}/{}", l.pagina + 1, total),
+                            FontId::proportional(10.5),
+                            Color32::from_rgb(158, 154, 176),
+                        );
+
+                        // × para quitarla del carrusel.
+                        let x = Rect::from_min_size(
+                            Pos2::new(rect.right() - 30.0, rect.top() + 2.0),
+                            Vec2::splat(28.0),
+                        );
+                        let bx = ui.interact(x, Id::unique(("fh_seguir_x", l.id)), Sense::click());
+                        p.circle_filled(x.center(), 12.0, Color32::from_black_alpha(120));
+                        p.text(
+                            x.center(),
+                            Align2::CENTER_CENTER,
+                            "×",
+                            FontId::proportional(15.0),
+                            Color32::from_rgb(228, 224, 238),
+                        );
+                        if bx.clicked() {
+                            olvidar = Some(l.clone());
+                        } else if resp.clicked() {
+                            abrir = Some(l.clone());
+                        }
+                    }
+                });
+            });
+        ui.add_space(12.0);
+
+        if let Some(l) = olvidar {
+            self.store.olvidar_lectura(l.fuente, l.id);
+            self.movil.progreso_firma.clear();
+            return false;
+        }
+        if let Some(l) = abrir {
+            self.abrir_lectura(&l);
+            return true;
+        }
+        false
     }
 
     fn mensaje_vacio(&self, modo: Modo) -> &'static str {
@@ -781,7 +1106,12 @@ impl FemApp {
                 .corner_radius(14.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let etiqueta = format!("📚  {}   ({} elementos)", c.nombre, c.items.len());
+                        let n = c.items.len();
+                        let etiqueta = format!(
+                            "📚  {}   ({n} {})",
+                            c.nombre,
+                            if n == 1 { "elemento" } else { "elementos" }
+                        );
                         if ui
                             .add_sized(
                                 Vec2::new(ui.available_width() - 56.0, TOQUE),
@@ -912,6 +1242,61 @@ impl FemApp {
                     }
                 });
 
+                // Apariencia: acento y fondo, al instante.
+                let mut acento_nuevo: Option<String> = None;
+                let mut fondo_nuevo: Option<String> = None;
+                tarjeta_ajustes(ui, "apariencia", accent, |ui| {
+                    ui.add_space(9.0);
+                    ui.label(RichText::new("color de acento").size(11.5).weak());
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for (hex, nombre) in ACENTOS {
+                            let col = super::parse_hex(hex);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                            ui.painter().circle_filled(rect.center(), 14.0, col);
+                            if self.store.perfil.acento.eq_ignore_ascii_case(hex) {
+                                ui.painter().circle_stroke(
+                                    rect.center(),
+                                    17.0,
+                                    Stroke::new(2.5, Color32::WHITE),
+                                );
+                            }
+                            let resp = resp.on_hover_text(nombre);
+                            if resp.clicked() {
+                                acento_nuevo = Some(hex.to_string());
+                            }
+                        }
+                    });
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("fondo").size(11.5).weak());
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, nombre) in FONDOS {
+                            if chip(ui, nombre, self.store.perfil.fondo == id, accent).clicked() {
+                                fondo_nuevo = Some(id.to_string());
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                });
+                if acento_nuevo.is_some() || fondo_nuevo.is_some() {
+                    if let Some(h) = acento_nuevo {
+                        self.store.perfil.acento = h;
+                    }
+                    if let Some(f) = fondo_nuevo {
+                        self.store.perfil.fondo = f;
+                    }
+                    self.store.save_perfil();
+                    self.accent = super::parse_hex(&self.store.perfil.acento);
+                    super::apply_theme(
+                        &self.ctx,
+                        self.accent,
+                        super::bg_of(&self.store.perfil.fondo),
+                    );
+                }
+
                 self.tarjeta_feed(ui, accent);
 
                 tarjeta_ajustes(ui, "estadísticas", accent, |ui| {
@@ -929,6 +1314,35 @@ impl FemApp {
                     });
                     ui.add_space(10.0);
                 });
+
+                if self.movil.cache_bytes.is_none() {
+                    self.movil.cache_bytes = Some(crate::jobs::cache_bytes());
+                }
+                let cache = self.movil.cache_bytes.unwrap_or(0);
+                let mut vaciar = false;
+                tarjeta_ajustes(ui, "datos", accent, |ui| {
+                    ui.add_space(8.0);
+                    let valor = format!("{:.0} MB", cache as f64 / (1024.0 * 1024.0));
+                    fila_ajuste(ui, "📦  Caché de miniaturas", &valor, accent, false, false);
+                    if ui
+                        .add_sized(
+                            Vec2::new(ui.available_width(), 44.0),
+                            super::btn("vaciar caché"),
+                        )
+                        .clicked()
+                    {
+                        vaciar = true;
+                    }
+                    ui.add_space(9.0);
+                });
+                if vaciar {
+                    let liberado = crate::jobs::vaciar_cache();
+                    self.movil.cache_bytes = Some(0);
+                    self.status = format!(
+                        "caché vaciada: {:.0} MB liberados",
+                        liberado as f64 / (1024.0 * 1024.0)
+                    );
+                }
 
                 tarjeta_ajustes(ui, "acerca de", accent, |ui| {
                     fila_ajuste(
@@ -1125,9 +1539,16 @@ impl FemApp {
 
         let mut elegido: Option<usize> = None;
         let mut nombre_cambiado = false;
+        // Con el teclado abierto, la hoja sube arriba para no quedar
+        // tapada por él.
+        let ancla = if ctx.egui_wants_keyboard_input() {
+            (Align2::CENTER_TOP, Vec2::new(0.0, 20.0))
+        } else {
+            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+        };
         let win = egui::Window::new("ajuste")
             .id(egui::Id::unique("fh_ajuste"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+            .anchor(ancla.0, ancla.1)
             .order(egui::Order::Foreground)
             .resizable(false)
             .collapsible(false)
@@ -1285,11 +1706,14 @@ impl FemApp {
         if resp.drag_stopped() {
             let dx = self.movil.swipe_dx;
             let zoom = self.zoom;
+            let desde_borde = self.movil.swipe_origen.is_some_and(|o| o.x <= EDGE_ATRAS);
             self.movil.swipe_origen = None;
             self.movil.swipe_dx = 0.0;
-            if zoom <= 1.02 && dx.abs() > 56.0 {
+            // Un gesto que nace en el borde es «atrás», no cambio de página.
+            if !desde_borde && zoom <= 1.02 && dx.abs() > 56.0 {
                 self.zoom = 1.0;
                 self.pan = Vec2::ZERO;
+                self.movil.tira_sel = None;
                 self.step(if dx < 0.0 { 1 } else { -1 });
             }
         }
@@ -1305,9 +1729,20 @@ impl FemApp {
                 }
             }
         }
-        // Toque simple en el centro: mostrar/ocultar barras.
+        // Toque simple en el centro: mostrar/ocultar barras (los toques en
+        // las barras son para sus botones y no deben ocultarlas).
         if resp.clicked() {
-            self.movil.barras = !self.movil.barras;
+            let en_barra = resp.interact_pointer_pos().is_some_and(|pos| {
+                let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), 54.0));
+                let bar = Rect::from_min_size(
+                    Pos2::new(area.left(), area.bottom() - 64.0),
+                    Vec2::new(area.width(), 64.0),
+                );
+                top.contains(pos) || bar.contains(pos)
+            });
+            if !en_barra {
+                self.movil.barras = !self.movil.barras;
+            }
         }
 
         // ---- imagen / carátula / spinner ----
@@ -1486,57 +1921,103 @@ impl FemApp {
             .collect();
         let alto_total: f32 = alturas.iter().sum::<f32>() + 4.0 * total.saturating_sub(1) as f32;
 
+        // Salto a una página (barra de progreso o «continuar leyendo»):
+        // se calcula la altura acumulada y se coloca el scroll ahí.
+        let mut salto_pag: Option<usize> = None;
+        if let Some(pag) = self.movil.tira_salto
+            && pag < total
+            && pag < self.eh_urls.len()
+        {
+            self.movil.tira_salto = None;
+            salto_pag = Some(pag);
+        }
+
         let mut primero_visible = self.eh_idx;
-        egui::ScrollArea::vertical()
-            .id_salt(("tira", p.id))
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("tira", p.id, self.tira_gen))
             .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show_viewport(ui, |ui, viewport| {
-                ui.set_height(alto_total);
-                let base = ui.max_rect().top();
-                let mut y = base;
-                let mut primero: Option<usize> = None;
-                for (i, h) in alturas.iter().enumerate() {
-                    let local = y - base;
-                    if local + h >= viewport.min.y - 8.0 && local <= viewport.max.y + 8.0 {
-                        if primero.is_none() {
-                            primero = Some(i);
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        if let Some(pag) = salto_pag {
+            let y: f32 = alturas[..pag].iter().map(|h| h + 4.0).sum();
+            scroll = scroll.vertical_scroll_offset(y);
+            primero_visible = pag;
+        }
+        scroll.show_viewport(ui, |ui, viewport| {
+            ui.set_height(alto_total);
+            let base = ui.max_rect().top();
+            // El salto se pide también como `scroll_to_rect`: con contenido
+            // de altura variable (imágenes que van llegando) el offset solo
+            // no agarra y la tira se resbalaba hacia la portada.
+            if let Some(pag) = salto_pag {
+                let y: f32 = alturas[..pag].iter().map(|h| h + 4.0).sum();
+                let rect = Rect::from_min_size(
+                    Pos2::new(ui.max_rect().left() + 4.0, base + y),
+                    Vec2::new(ancho, alturas[pag]),
+                );
+                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+            }
+            let mut y = base;
+            let mut primero: Option<usize> = None;
+            for (i, h) in alturas.iter().enumerate() {
+                let local = y - base;
+                if local + h >= viewport.min.y - 8.0 && local <= viewport.max.y + 8.0 {
+                    if primero.is_none() {
+                        primero = Some(i);
+                    }
+                    let rect = Rect::from_min_size(
+                        Pos2::new(ui.max_rect().left() + 4.0, y),
+                        Vec2::new(ancho, *h),
+                    );
+                    // Tocar una página la selecciona: el 💾 guarda ESA.
+                    let resp =
+                        ui.interact(rect, Id::unique(("fh_tira_pag", p.id, i)), Sense::click());
+                    if resp.clicked() {
+                        self.movil.tira_sel = if self.movil.tira_sel == Some(i) {
+                            None
+                        } else {
+                            Some(i)
+                        };
+                    }
+                    match cache.get(&i) {
+                        Some((id, _, _)) => {
+                            ui.painter().image(
+                                *id,
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
                         }
-                        let rect = Rect::from_min_size(
-                            Pos2::new(ui.max_rect().left() + 4.0, y),
-                            Vec2::new(ancho, *h),
-                        );
-                        match cache.get(&i) {
-                            Some((id, _, _)) => {
-                                ui.painter().image(
-                                    *id,
-                                    rect,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                            }
-                            None => {
-                                ui.painter()
-                                    .rect_filled(rect, 6.0, Color32::from_rgb(17, 16, 23));
-                                ui.painter().text(
-                                    rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    "cargando…",
-                                    FontId::proportional(13.0),
-                                    Color32::from_rgb(120, 118, 138),
-                                );
-                            }
+                        None => {
+                            ui.painter()
+                                .rect_filled(rect, 6.0, Color32::from_rgb(17, 16, 23));
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                "cargando…",
+                                FontId::proportional(13.0),
+                                Color32::from_rgb(120, 118, 138),
+                            );
                         }
                     }
-                    y += h + 4.0;
+                    if self.movil.tira_sel == Some(i) {
+                        ui.painter().rect_stroke(
+                            rect,
+                            4.0,
+                            Stroke::new(2.5, accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
-                if let Some(i) = primero {
-                    primero_visible = i;
-                }
-            });
+                y += h + 4.0;
+            }
+            if let Some(i) = primero {
+                primero_visible = i;
+            }
+        });
 
         if self.eh_idx != primero_visible {
             self.eh_idx = primero_visible;
+            self.guardar_progreso();
         }
         if let Some(id) = self.eh_clave {
             self.eh_ultima.insert(id, primero_visible);
@@ -1561,8 +2042,7 @@ impl FemApp {
         accent: Color32,
     ) {
         let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), 54.0));
-        ui.painter()
-            .rect_filled(top, 0.0, Color32::from_black_alpha(205));
+        degradado(ui.painter(), top, 205, 0);
 
         let cerrar = Rect::from_min_size(
             Pos2::new(top.left() + 6.0, top.top() + 5.0),
@@ -1574,9 +2054,10 @@ impl FemApp {
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::NONE),
         );
+        let pag_mostrada = self.movil.tira_sel.unwrap_or(self.eh_idx);
         let titulo = match self.eh_total {
-            Some(t) => format!("#{}  ·  pág {}/{}", p.id, self.eh_idx + 1, t),
-            None => format!("#{}  ·  pág {}", p.id, self.eh_idx + 1),
+            Some(t) => format!("#{}  ·  pág {}/{}", p.id, pag_mostrada + 1, t),
+            None => format!("#{}  ·  pág {}", p.id, pag_mostrada + 1),
         };
         ui.painter().text(
             Pos2::new(cerrar.right() + 10.0, top.center().y),
@@ -1586,7 +2067,7 @@ impl FemApp {
             Color32::WHITE,
         );
         let total = self.eh_total.unwrap_or(self.eh_urls.len()).max(1);
-        let frac = ((self.eh_idx + 1) as f32 / total as f32).clamp(0.0, 1.0);
+        let frac = ((pag_mostrada + 1) as f32 / total as f32).clamp(0.0, 1.0);
         ui.painter().rect_filled(
             Rect::from_min_size(
                 Pos2::new(top.left(), top.bottom() - 2.0),
@@ -1595,6 +2076,16 @@ impl FemApp {
             0.0,
             accent,
         );
+        // La barra se toca o arrastra para saltar de página. Se lee el
+        // puntero directamente: así funciona aunque la imagen de fondo
+        // reclame el clic.
+        let zona = Rect::from_min_size(
+            Pos2::new(top.left(), top.bottom() - 22.0),
+            Vec2::new(top.width(), 22.0),
+        );
+        if let Some(pag) = zona_progreso(ui, zona, total) {
+            self.ir_a_pagina(pag);
+        }
         if b.clicked() {
             self.close_viewer();
             return;
@@ -1604,8 +2095,7 @@ impl FemApp {
             Pos2::new(area.left(), area.bottom() - 64.0),
             Vec2::new(area.width(), 64.0),
         );
-        ui.painter()
-            .rect_filled(bar, 0.0, Color32::from_black_alpha(205));
+        degradado(ui.painter(), bar, 0, 205);
         let margen = 8.0;
         let w = (bar.width() - margen * 2.0 - 8.0 * 2.0) / 3.0;
         let alto = 48.0;
@@ -1664,8 +2154,7 @@ impl FemApp {
     ) {
         // ---- barra superior ----
         let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), 54.0));
-        ui.painter()
-            .rect_filled(top, 0.0, Color32::from_black_alpha(190));
+        degradado(ui.painter(), top, 205, 0);
 
         let cerrar = Rect::from_min_size(
             Pos2::new(top.left() + 6.0, top.top() + 5.0),
@@ -1693,13 +2182,34 @@ impl FemApp {
             Color32::WHITE,
         );
 
+        // Progreso de la galería: la línea bajo el título se toca o
+        // arrastra para saltar de página (igual que en la tira).
+        if self.eh_clave.is_some() {
+            let total = self.eh_total.unwrap_or(self.eh_urls.len()).max(1);
+            let frac = ((self.eh_idx + 1) as f32 / total as f32).clamp(0.0, 1.0);
+            ui.painter().rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(top.left(), top.bottom() - 2.0),
+                    Vec2::new(top.width() * frac, 2.0),
+                ),
+                0.0,
+                accent,
+            );
+            let zona = Rect::from_min_size(
+                Pos2::new(top.left(), top.bottom() - 22.0),
+                Vec2::new(top.width(), 22.0),
+            );
+            if let Some(pag) = zona_progreso(ui, zona, total) {
+                self.ir_a_pagina(pag);
+            }
+        }
+
         // ---- barra inferior de acciones ----
         let bar = Rect::from_min_size(
             Pos2::new(area.left(), area.bottom() - 64.0),
             Vec2::new(area.width(), 64.0),
         );
-        ui.painter()
-            .rect_filled(bar, 0.0, Color32::from_black_alpha(205));
+        degradado(ui.painter(), bar, 0, 205);
 
         let margen = 8.0;
         let w = (bar.width() - margen * 2.0 - 8.0 * 4.0) / 5.0;
@@ -1785,6 +2295,7 @@ impl FemApp {
         let mut guardar = false;
         let mut fav = false;
         let mut cerrar = false;
+        let mut colec = false;
         let es_fav = self.store.find_favorita(p.fuente, p.id).is_some();
         // En una galería, «guardar» baja la última página leída (o la
         // portada si aún no se abrió): el botón lo dice para no confundir.
@@ -1867,6 +2378,18 @@ impl FemApp {
                     guardar = true;
                 }
                 if ui
+                    .add_sized(
+                        Vec2::new(ui.available_width(), TOQUE),
+                        super::btn(&format!(
+                            "📚 colecciones ({})",
+                            self.store.colecciones.len()
+                        )),
+                    )
+                    .clicked()
+                {
+                    colec = true;
+                }
+                if ui
                     .add_sized(Vec2::new(ui.available_width(), TOQUE), super::btn("cerrar"))
                     .clicked()
                 {
@@ -1894,8 +2417,225 @@ impl FemApp {
             self.movil.hoja = None;
             self.save_post(idx);
         }
+        if colec {
+            self.movil.hoja = None;
+            self.movil.hoja_colec = Some(idx);
+        }
         if cerrar {
             self.movil.hoja = None;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Sub-hoja: colecciones de una tarjeta
+    // ------------------------------------------------------------------
+
+    /// Desde la hoja del toque largo: en qué colecciones está esta imagen.
+    fn movil_hoja_colec(&mut self, idx: usize) {
+        let Some(p) = self.active_list().get(idx).cloned() else {
+            self.movil.hoja_colec = None;
+            return;
+        };
+        let ctx = self.ctx.clone();
+        let pantalla = ctx.content_rect();
+        let accent = self.accent;
+        let mut volver = false;
+        let mut cerrar = false;
+        let mut alternar: Option<String> = None;
+        let mut crear = false;
+        let lista: Vec<(String, bool, usize)> = self
+            .store
+            .colecciones
+            .iter()
+            .map(|c| {
+                (
+                    c.nombre.clone(),
+                    c.items.contains(&(p.fuente, p.id)),
+                    c.items.len(),
+                )
+            })
+            .collect();
+
+        let fondo = egui::Area::new(Id::unique("fh_hoja_colec_fondo"))
+            .order(egui::Order::Middle)
+            .fixed_pos(pantalla.left_top())
+            .constrain(false)
+            .show(&ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+                resp.clicked()
+            });
+
+        let ancla = if ctx.egui_wants_keyboard_input() {
+            (Align2::CENTER_TOP, Vec2::new(0.0, 20.0))
+        } else {
+            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -NAV_H - 8.0))
+        };
+        let win = egui::Window::new("colecciones")
+            .id(Id::unique("fh_hoja_colec"))
+            .anchor(ancla.0, ancla.1)
+            .order(egui::Order::Foreground)
+            .resizable(false)
+            .collapsible(false)
+            .title_bar(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(28, 27, 38))
+                    .corner_radius(18.0)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(&ctx, |ui| {
+                ui.set_width(310.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("📚  #{}", p.id)).size(16.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("×").size(22.0))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            cerrar = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("toca para añadir o quitar").size(11.5).weak());
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("fh_hoja_colec_lista")
+                    .max_height(280.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if lista.is_empty() {
+                            ui.label(
+                                RichText::new("aún no hay colecciones; crea una abajo")
+                                    .size(12.5)
+                                    .weak(),
+                            );
+                        }
+                        for (nombre, dentro, total) in &lista {
+                            let marca = if *dentro { "✅" } else { "▫" };
+                            let etiqueta = format!("{marca}  {nombre}   ({total})");
+                            if ui
+                                .add_sized(
+                                    Vec2::new(ui.available_width(), TOQUE),
+                                    egui::Button::new(RichText::new(etiqueta).size(15.0).color(
+                                        if *dentro {
+                                            accent
+                                        } else {
+                                            Color32::from_rgb(225, 222, 238)
+                                        },
+                                    ))
+                                    .fill(if *dentro {
+                                        accent.gamma_multiply(0.14)
+                                    } else {
+                                        Color32::from_rgb(36, 34, 47)
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if *dentro {
+                                            accent.gamma_multiply(0.6)
+                                        } else {
+                                            Color32::from_rgb(56, 54, 68)
+                                        },
+                                    ))
+                                    .corner_radius(12.0),
+                                )
+                                .clicked()
+                            {
+                                alternar = Some(nombre.clone());
+                            }
+                            ui.add_space(5.0);
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let edit = ui.add_sized(
+                        Vec2::new(ui.available_width() - 84.0, 42.0),
+                        egui::TextEdit::singleline(&mut self.movil.nueva_colec_hoja)
+                            .hint_text("nueva colección…"),
+                    );
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui
+                        .add_sized(Vec2::new(76.0, 42.0), super::btn("crear"))
+                        .clicked()
+                        || enter
+                    {
+                        crear = true;
+                    }
+                });
+                ui.add_space(8.0);
+                if ui
+                    .add_sized(
+                        Vec2::new(ui.available_width(), 42.0),
+                        super::btn("‹ volver"),
+                    )
+                    .clicked()
+                {
+                    volver = true;
+                }
+            });
+
+        let caja = win.map(|w| w.response.rect);
+        let fuera = caja
+            .is_none_or(|r| ctx.input(|i| i.pointer.interact_pos().is_none_or(|p| !r.contains(p))));
+        if fondo.inner && fuera {
+            cerrar = true;
+        }
+
+        if let Some(nombre) = alternar {
+            let dentro = self.store.toggle_en_coleccion(&nombre, p.fuente, p.id);
+            if dentro {
+                // Una colección es una carpeta de favoritas: si aún no lo
+                // era, la imagen pasa a favoritas al entrar en ella.
+                self.favoritear(&p);
+            }
+            self.status = if dentro {
+                format!("añadida a «{nombre}»")
+            } else {
+                format!("quitada de «{nombre}»")
+            };
+            if self.movil.coleccion.as_deref() == Some(nombre.as_str()) {
+                self.rebuild_fav_posts();
+                self.ensure_fav_thumbs();
+            }
+        }
+        if crear {
+            let nombre = self.movil.nueva_colec_hoja.trim().to_string();
+            if !nombre.is_empty() {
+                let nueva = self.store.add_coleccion(&nombre);
+                let existe = self.store.colecciones.iter().any(|c| c.nombre == nombre);
+                if existe && !self.store.en_coleccion(&nombre, p.fuente, p.id) {
+                    self.store.toggle_en_coleccion(&nombre, p.fuente, p.id);
+                    self.favoritear(&p);
+                    self.status = if nueva {
+                        format!("colección «{nombre}» creada con esta imagen")
+                    } else {
+                        format!("añadida a «{nombre}»")
+                    };
+                } else if nueva {
+                    if !self.store.en_coleccion(&nombre, p.fuente, p.id) {
+                        self.store.toggle_en_coleccion(&nombre, p.fuente, p.id);
+                        self.favoritear(&p);
+                    }
+                    self.status = format!("colección «{nombre}» creada");
+                } else {
+                    self.status = format!("ya está en «{nombre}»");
+                }
+                self.movil.nueva_colec_hoja.clear();
+            }
+        }
+        if volver {
+            self.movil.hoja_colec = None;
+            self.movil.hoja = Some(idx);
+            return;
+        }
+        if cerrar {
+            self.movil.hoja_colec = None;
         }
     }
 
@@ -1921,13 +2661,18 @@ impl FemApp {
         if self.status.is_empty() {
             return;
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        // Se desvanece en el último medio segundo.
+        let vida = 4.0f32;
         let edad = self
             .movil
             .status_t0
             .map(|t| ahora.saturating_duration_since(t))
             .unwrap_or_default();
-        if edad > Duration::from_secs(4) {
+        let seg = edad.as_secs_f32();
+        let alfa = ((vida - seg) / 0.5).clamp(0.0, 1.0);
+        let a = (alfa * 255.0) as u8;
+        ui.ctx().request_repaint_after(Duration::from_millis(90));
+        if alfa <= 0.0 {
             self.status.clear();
             self.movil.status_visto.clear();
             self.movil.status_t0 = None;
@@ -1938,26 +2683,42 @@ impl FemApp {
         } else {
             (Align2::CENTER_BOTTOM, Vec2::new(0.0, -(NAV_H + 10.0)))
         };
+        let accent = self.accent;
         egui::Area::new(Id::unique("fh_status_m"))
             .order(egui::Order::Foreground)
             .anchor(ancla.0, ancla.1)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_black_alpha(190))
+                    .fill(Color32::from_rgba_unmultiplied(
+                        0,
+                        0,
+                        0,
+                        (190 * a as u32 / 255) as u8,
+                    ))
                     .corner_radius(999.0)
-                    .inner_margin(egui::Margin::symmetric(14, 6))
+                    .inner_margin(egui::Margin::symmetric(13, 6))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(&self.status)
-                                .size(12.5)
-                                .color(Color32::from_rgb(235, 232, 245)),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (punto, _) =
+                                ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                punto.center(),
+                                3.5,
+                                accent.gamma_multiply(alfa),
+                            );
+                            ui.label(
+                                RichText::new(&self.status)
+                                    .size(12.5)
+                                    .color(Color32::from_rgba_unmultiplied(235, 232, 245, a)),
+                            );
+                        });
                     });
             });
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Modo {
     Feed,
     Buscar,
