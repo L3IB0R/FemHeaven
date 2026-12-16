@@ -283,6 +283,9 @@ pub fn fnv64(url: &str) -> u64 {
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(30))
+        // Los nodos H@H caídos de E-Hentai no rechazan: dejan la conexión
+        // colgada. Sin este tope la página esperaba 30 s antes de rendirse.
+        .timeout_connect(std::time::Duration::from_secs(8))
         .build()
 }
 
@@ -294,6 +297,28 @@ const PAUSA_EH: std::time::Duration = std::time::Duration::from_millis(400);
 /// NUNCA se cachea: se pide fresca cada vez.
 fn eh_pagina_fresca(url: &str) -> bool {
     url.contains("://e-hentai.org/s/") || url.contains("://exhentai.org/s/")
+}
+
+/// Baja la imagen de una página `/s/`. E-Hentai reparte las imágenes
+/// entre nodos H@H y, si el asignado está caído, su propio JS reintenta
+/// con `?nl=`, que devuelve la URL de otro nodo. Sin esto algunas
+/// galerías se quedaban para siempre en «cargando».
+fn bajar_eh_pagina(a: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
+    let html = fetch_text(a, url)?;
+    let src = booru::parse_eh_imagen(&html).context("sin imagen en la página")?;
+    match fetch_bytes(a, &src, false) {
+        Ok(b) => Ok(b),
+        Err(primero) => {
+            let Some(nl) = booru::parse_eh_nl(&html) else {
+                return Err(primero);
+            };
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let html = fetch_text(a, &format!("{url}{sep}nl={nl}"))
+                .with_context(|| format!("reintentando otro nodo tras «{primero:#}»"))?;
+            let src = booru::parse_eh_imagen(&html).context("sin imagen en la página")?;
+            fetch_bytes(a, &src, false)
+        }
+    }
 }
 
 /// Baja una página HTML (con caché por URL; las `/s/` de E-Hentai
@@ -777,47 +802,49 @@ pub fn spawn_view_thread(
                     idx,
                     url,
                 } => {
-                    std::thread::sleep(PAUSA_EH);
-                    let res = (|| -> Result<(image::RgbaImage, Vec<u8>)> {
-                        // La página /s/ es estable: la imagen detrás caduca
-                        // (keystamp), así que se pide SIN caché.
-                        let html = fetch_text(&agent, &url)?;
-                        let src =
-                            booru::parse_eh_imagen(&html).context("sin imagen en la página")?;
+                    // Cada página se baja en su propio hilo: la app ya
+                    // limita cuántas hay en vuelo (`EH_EN_VUELO`), y así
+                    // las precargas avanzan a la vez en vez de hacer cola
+                    // detrás de la página visible.
+                    let ctx = ctx.clone();
+                    let agent = agent.clone();
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
                         std::thread::sleep(PAUSA_EH);
-                        let b = fetch_bytes(&agent, &src, false)?;
-                        let img = decode_capped(&b, 4096)?;
-                        Ok((img, b))
-                    })();
-                    match res {
-                        Ok((image, bytes)) => {
-                            let _ = tx.send(Msg::EhPagina {
-                                gen_id,
-                                id,
-                                idx,
-                                image,
-                                bytes,
-                            });
+                        let res = (|| -> Result<(image::RgbaImage, Vec<u8>)> {
+                            // La página /s/ es estable: la imagen detrás
+                            // caduca (keystamp), así que se pide SIN caché.
+                            let b = bajar_eh_pagina(&agent, &url)?;
+                            let img = decode_capped(&b, 4096)?;
+                            Ok((img, b))
+                        })();
+                        match res {
+                            Ok((image, bytes)) => {
+                                let _ = tx.send(Msg::EhPagina {
+                                    gen_id,
+                                    id,
+                                    idx,
+                                    image,
+                                    bytes,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Msg::EhPaginaFail {
+                                    gen_id,
+                                    id,
+                                    idx,
+                                    msg: format!("{e:#}"),
+                                });
+                            }
                         }
-                        Err(e) => {
-                            let _ = tx.send(Msg::EhPaginaFail {
-                                gen_id,
-                                id,
-                                idx,
-                                msg: format!("{e:#}"),
-                            });
-                        }
-                    }
-                    ctx.request_repaint();
+                        ctx.request_repaint();
+                    });
                 }
                 ViewJob::SaveEh { gen_id, url, base } => {
                     std::thread::sleep(PAUSA_EH);
                     let res = (|| -> Result<Msg> {
-                        let html = fetch_text(&agent, &url)?;
-                        let src =
-                            booru::parse_eh_imagen(&html).context("sin imagen en la página")?;
                         std::thread::sleep(PAUSA_EH);
-                        let b = fetch_bytes(&agent, &src, false)?;
+                        let b = bajar_eh_pagina(&agent, &url)?;
                         let path = write_picture(&b, &base)?;
                         Ok(Msg::Saved { gen_id, path })
                     })();
@@ -833,11 +860,8 @@ pub fn spawn_view_thread(
                 } => {
                     std::thread::sleep(PAUSA_EH);
                     let res = (|| -> Result<String> {
-                        let html = fetch_text(&agent, &url)?;
-                        let src =
-                            booru::parse_eh_imagen(&html).context("sin imagen en la página")?;
                         std::thread::sleep(PAUSA_EH);
-                        let b = fetch_bytes(&agent, &src, false)?;
+                        let b = bajar_eh_pagina(&agent, &url)?;
                         write_picture(&b, &base)
                     })();
                     // Un fallo puntual no tira abajo la descarga entera:
@@ -960,10 +984,7 @@ pub fn selftest() -> Result<()> {
         );
         if let Some(url) = paginas.first() {
             std::thread::sleep(PAUSA_EH);
-            let pag = fetch_text(&a, url)?;
-            let src = booru::parse_eh_imagen(&pag).context("sin imagen en la página")?;
-            std::thread::sleep(PAUSA_EH);
-            let b = fetch_bytes(&a, &src, false)?;
+            let b = bajar_eh_pagina(&a, url)?;
             let img = decode_capped(&b, 4096)?;
             println!(
                 "  imagen: {}x{} ({} KiB)",

@@ -5,7 +5,7 @@
 //! E-Hentai, guardado…); aquí solo cambia *cómo se pinta y se toca*.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Id, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2,
@@ -109,6 +109,9 @@ pub struct Movil {
     pub tira_sel: Option<usize>,
     /// Página a la que hay que saltar al abrir la tira (continuar leyendo).
     pub tira_salto: Option<usize>,
+    /// Hasta cuándo se reaplica ese salto: mientras las imágenes de
+    /// alrededor llegan y cambian de alto, el destino se queda fijo.
+    pub tira_pin: Option<Instant>,
     /// Tamaño de la caché leído al abrir «datos» (bytes).
     pub cache_bytes: Option<u64>,
     /// Firma de las galerías de «seguir leyendo» ya pedidas (miniaturas).
@@ -140,6 +143,7 @@ impl Default for Movil {
             nueva_colec_hoja: String::new(),
             tira_sel: None,
             tira_salto: None,
+            tira_pin: None,
             cache_bytes: None,
             progreso_firma: String::new(),
             status_visto: String::new(),
@@ -166,6 +170,28 @@ impl Ajuste {
             Ajuste::Nombre => "tu nombre",
         }
     }
+}
+
+/// Cuántas páginas de la ventana de lectura ya están listas de cuántas
+/// hacen falta. `None` cuando no queda nada por llegar (o no es una
+/// galería). Las que fallaron cuentan como terminadas: su hueco ya
+/// ofrece reintentar.
+fn carga_ventana(app: &FemApp) -> Option<(usize, usize)> {
+    if app.eh_clave.is_none() || app.eh_urls.is_empty() {
+        return None;
+    }
+    let idx = app.eh_idx;
+    let fin = (idx + super::EH_ADELANTE + 1).min(app.eh_urls.len());
+    if fin <= idx {
+        return None;
+    }
+    let listas = (idx..fin)
+        .filter(|i| {
+            app.eh_cache.contains_key(i) || app.eh_visible == Some(*i) || app.eh_fallos.contains(i)
+        })
+        .count();
+    let total = fin - idx;
+    (listas < total).then_some((listas, total))
 }
 
 /// Asita de arrastre en la parte de arriba de las hojas: en el móvil
@@ -709,7 +735,10 @@ impl FemApp {
             return;
         }
 
-        let mut abrir: Option<usize> = None;
+        // Se guarda la identidad (fuente + id), no el índice: si el
+        // listado se refresca entre el fotograma que pinta la tarjeta y
+        // el toque, el índice abriría otra galería.
+        let mut abrir: Option<(Source, u64)> = None;
         let mut abrio = false;
 
         egui::ScrollArea::vertical()
@@ -753,6 +782,7 @@ impl FemApp {
                                 is_fav,
                                 accent,
                             );
+                            let pid = (p.fuente, p.id);
                             // Toque largo (650 ms sin mover el dedo):
                             // abre la hoja de opciones de esa tarjeta.
                             let pos = ui.input(|i| i.pointer.interact_pos());
@@ -768,7 +798,7 @@ impl FemApp {
                                 self.movil.hoja = Some(idx);
                             }
                             if resp.clicked() && !self.movil.pulso_hecho {
-                                abrir.get_or_insert(idx);
+                                abrir.get_or_insert(pid);
                             }
                         }
                     });
@@ -800,8 +830,8 @@ impl FemApp {
         if abrio {
             return;
         }
-        if let Some(i) = abrir {
-            self.movil_abrir(i);
+        if let Some((fuente, id)) = abrir {
+            self.movil_abrir_id(fuente, id);
         }
         // La hoja se repinta cada fotograma mientras esté abierta.
         if let Some(i) = self.movil.hoja_colec {
@@ -984,6 +1014,20 @@ impl FemApp {
 
     /// Abre una tarjeta. Los vídeos no se decodifican aquí: se muestra su
     /// carátula y se ofrece abrirlos con el reproductor del teléfono.
+    /// Abre una tarjeta por identidad (fuente + id) y no por posición: el
+    /// listado puede refrescarse entre que se pinta y que llega el toque,
+    /// y entonces el índice apuntaría a otra galería.
+    fn movil_abrir_id(&mut self, fuente: Source, id: u64) {
+        match self
+            .active_list()
+            .iter()
+            .position(|q| q.fuente == fuente && q.id == id)
+        {
+            Some(idx) => self.movil_abrir(idx),
+            None => self.status = "la lista cambió; toca otra vez".into(),
+        }
+    }
+
     fn movil_abrir(&mut self, idx: usize) {
         let Some(p) = self.active_list().get(idx).cloned() else {
             return;
@@ -1674,6 +1718,50 @@ impl FemApp {
     // Visor inmersivo
     // ------------------------------------------------------------------
 
+    /// Pastilla de precarga: «cargando 2/9» con su barra fina. En el
+    /// visor de página se oculta en pantalla completa; en la tira va
+    /// siempre bajo la cabecera.
+    fn movil_carga(&self, ui: &mut egui::Ui, area: Rect, accent: Color32, tira: bool) {
+        if !tira && !self.movil.barras {
+            return;
+        }
+        let Some((listas, total)) = carga_ventana(self) else {
+            return;
+        };
+        let frac = listas as f32 / total as f32;
+        let y = if tira {
+            area.top() + 78.0
+        } else {
+            area.bottom() - 88.0
+        };
+        let r = Rect::from_center_size(Pos2::new(area.center().x, y), Vec2::new(172.0, 32.0));
+        let p = ui.painter();
+        p.rect_filled(r, 16.0, Color32::from_rgba_unmultiplied(20, 19, 27, 228));
+        p.rect_stroke(
+            r,
+            16.0,
+            Stroke::new(1.0, Color32::from_rgb(48, 46, 62)),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            r.center() + Vec2::new(0.0, -4.0),
+            Align2::CENTER_CENTER,
+            format!("cargando {listas}/{total}"),
+            FontId::proportional(13.0),
+            Color32::from_rgb(206, 203, 220),
+        );
+        let barra = Rect::from_min_size(
+            Pos2::new(r.left() + 12.0, r.bottom() - 10.0),
+            Vec2::new(r.width() - 24.0, 3.0),
+        );
+        p.rect_filled(barra, 1.5, Color32::from_rgb(52, 50, 66));
+        p.rect_filled(
+            Rect::from_min_size(barra.min, Vec2::new(barra.width() * frac.max(0.02), 3.0)),
+            1.5,
+            accent,
+        );
+    }
+
     fn movil_visor(&mut self, ui: &mut egui::Ui) {
         let Some(idx) = self.view_idx else {
             return;
@@ -1813,6 +1901,29 @@ impl FemApp {
                 FontId::proportional(16.0),
                 Color32::GRAY,
             );
+        } else if self.eh_clave.is_some() && self.eh_fallos.contains(&self.eh_idx) {
+            // La página falló: se dice y se ofrece reintentar, en vez de
+            // dejar la miniatura estirada (que se veía borrosa).
+            ui.painter().text(
+                area.center() + Vec2::new(0.0, -48.0),
+                Align2::CENTER_CENTER,
+                "no se pudo cargar esta página",
+                FontId::proportional(16.0),
+                Color32::from_rgb(198, 194, 208),
+            );
+            let r =
+                Rect::from_center_size(area.center() + Vec2::new(0.0, 4.0), Vec2::new(210.0, 48.0));
+            let b = ui.put(
+                r,
+                egui::Button::new(RichText::new("reintentar").size(16.0).color(Color32::WHITE))
+                    .fill(accent.gamma_multiply(0.35))
+                    .stroke(Stroke::new(1.0, accent))
+                    .corner_radius(14.0),
+            );
+            if b.clicked() {
+                let pag = self.eh_idx;
+                self.reintentar_pagina(pag);
+            }
         } else {
             mostrar_caratula = true;
         }
@@ -1868,6 +1979,7 @@ impl FemApp {
 
         // ---- barras (modo cine) ----
         if self.movil.barras {
+            self.movil_carga(ui, area, accent, false);
             self.movil_barras_visor(ui, area, &p, idx, n, accent);
         }
 
@@ -1958,8 +2070,20 @@ impl FemApp {
             && pag < total
             && pag < self.eh_urls.len()
         {
-            self.movil.tira_salto = None;
             salto_pag = Some(pag);
+            // Se reaplica durante un momento: el primer fotograma el
+            // scroll aún no conoce la altura del contenido (recorta el
+            // offset) y, según van llegando las imágenes de alrededor,
+            // sus altos cambian y el destino se desplazaría solo.
+            let ahora = Instant::now();
+            let hasta = *self
+                .movil
+                .tira_pin
+                .get_or_insert_with(|| ahora + Duration::from_millis(1400));
+            if ahora >= hasta {
+                self.movil.tira_salto = None;
+                self.movil.tira_pin = None;
+            }
         }
 
         let mut primero_visible = self.eh_idx;
@@ -1990,7 +2114,10 @@ impl FemApp {
             let mut primero: Option<usize> = None;
             for (i, h) in alturas.iter().enumerate() {
                 let local = y - base;
-                if local + h >= viewport.min.y - 8.0 && local <= viewport.max.y + 8.0 {
+                // La página que termina justo en el borde superior ya no
+                // se ve: no cuenta como «primera» (si contara, al saltar
+                // se precargaría la de arriba y su alto movería el salto).
+                if local + h > viewport.min.y + 2.0 && local <= viewport.max.y + 8.0 {
                     if primero.is_none() {
                         primero = Some(i);
                     }
@@ -2002,11 +2129,23 @@ impl FemApp {
                     let resp =
                         ui.interact(rect, Id::unique(("fh_tira_pag", p.id, i)), Sense::click());
                     if resp.clicked() {
-                        self.movil.tira_sel = if self.movil.tira_sel == Some(i) {
-                            None
+                        let y_tap = resp
+                            .interact_pointer_pos()
+                            .map(|pos| pos.y)
+                            .unwrap_or(area.center().y);
+                        let en_barra = y_tap < area.top() + top_h || y_tap > area.bottom() - bar_h;
+                        if en_barra {
+                            // La barra ya se encarga: no se selecciona la
+                            // página que queda debajo.
+                        } else if self.eh_fallos.contains(&i) {
+                            self.reintentar_pagina(i);
                         } else {
-                            Some(i)
-                        };
+                            self.movil.tira_sel = if self.movil.tira_sel == Some(i) {
+                                None
+                            } else {
+                                Some(i)
+                            };
+                        }
                     }
                     match cache.get(&i) {
                         Some((id, _, _)) => {
@@ -2025,12 +2164,21 @@ impl FemApp {
                         None => {
                             ui.painter()
                                 .rect_filled(rect, 6.0, Color32::from_rgb(17, 16, 23));
+                            let fallo = self.eh_fallos.contains(&i);
+                            let (txt, col) = if fallo {
+                                (
+                                    "no se pudo cargar\ntoca para reintentar",
+                                    Color32::from_rgb(221, 150, 158),
+                                )
+                            } else {
+                                ("cargando…", Color32::from_rgb(120, 118, 138))
+                            };
                             ui.painter().text(
                                 rect.center(),
                                 Align2::CENTER_CENTER,
-                                "cargando…",
+                                txt,
                                 FontId::proportional(13.0),
-                                Color32::from_rgb(120, 118, 138),
+                                col,
                             );
                         }
                     }
@@ -2060,6 +2208,10 @@ impl FemApp {
         self.eh_podar();
         self.eh_precargar();
 
+        self.movil_carga(ui, area, accent, true);
+        if carga_ventana(self).is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
         self.movil_barras_tira(ui, area, p, idx, accent);
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             self.close_viewer();

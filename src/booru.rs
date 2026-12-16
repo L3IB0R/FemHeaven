@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::LazyLock;
 
-pub const UA: &str = "FemHeaven/0.9.0 (personal gallery)";
+pub const UA: &str = "FemHeaven/0.9.1 (personal gallery)";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub enum Source {
@@ -327,6 +327,9 @@ static EH_S: LazyLock<Regex> =
 static EH_TOTAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)of (\d+) images").unwrap());
 /// URL fresca de la imagen dentro de una página `/s/`.
 static EH_IMG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"id="img" src="([^"]+)""#).unwrap());
+/// Reintento de nodo (`onerror="… nl('40582-499274')"`): si el servidor
+/// H@H asignado está caído, este parámetro devuelve otro que sí responde.
+static EH_NL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"nl\('([^']+)'\)"#).unwrap());
 
 /// Busca en E-Hentai: una tarjeta por galería. `page` 0-based con bloques
 /// de 25 (`&next=`). El orden y el contenido «seguro» no son soportados
@@ -419,6 +422,11 @@ pub fn parse_eh_total(html: &str) -> Option<usize> {
 /// siempre de nuevo, sin cachear).
 pub fn parse_eh_imagen(html: &str) -> Option<String> {
     Some(html_dec(&EH_IMG.captures(html)?[1]))
+}
+
+/// Token `nl` que la propia página usa cuando su nodo de imágenes falla.
+pub fn parse_eh_nl(html: &str) -> Option<String> {
+    Some(EH_NL.captures(html)?[1].to_string())
 }
 
 /// Decodifica las entidades HTML más comunes de los títulos.

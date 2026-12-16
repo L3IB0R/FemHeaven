@@ -419,6 +419,9 @@ pub struct FemApp {
     eh_visible: Option<usize>,
     /// Páginas cuya petición está en vuelo (evita pedirlas dos veces).
     eh_pidiendo: HashSet<usize>,
+    /// Páginas que fallaron de verdad (nodo caído, 404…): la precarga no
+    /// las reintenta en bucle; se reintentan al tocarlas.
+    eh_fallos: HashSet<usize>,
     /// Un bloque de URLs (`?p=N`) está en camino, pedido por la precarga
     /// o por el usuario al llegar al final de los conocidos.
     eh_bloque_pidiendo: bool,
@@ -608,6 +611,7 @@ impl FemApp {
             eh_cache: HashMap::new(),
             eh_visible: None,
             eh_pidiendo: HashSet::new(),
+            eh_fallos: HashSet::new(),
             eh_bloque_pidiendo: false,
             eh_bajar: None,
             eh_guardar: None,
@@ -1005,6 +1009,7 @@ impl FemApp {
                     bytes,
                 } if gen_id == self.gen_id && self.eh_clave == Some(id) => {
                     self.eh_pidiendo.remove(&idx);
+                    self.eh_fallos.remove(&idx);
                     let (w, h) = (image.width() as usize, image.height() as usize);
                     let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], image.as_raw());
                     let handle = self.ctx.load_texture(
@@ -1062,6 +1067,7 @@ impl FemApp {
                     msg,
                 } if gen_id == self.gen_id && self.eh_clave == Some(id) => {
                     self.eh_pidiendo.remove(&idx);
+                    self.eh_fallos.insert(idx);
                     if self.eh_idx == idx {
                         self.full_loading = false;
                         self.status = format!("página {}: {msg}", idx + 1);
@@ -1586,6 +1592,7 @@ impl FemApp {
         self.eh_cache.clear();
         self.eh_visible = None;
         self.eh_pidiendo.clear();
+        self.eh_fallos.clear();
         self.eh_bloque_pidiendo = false;
         self.eh_clave = Some(p.id);
         #[cfg(target_os = "android")]
@@ -1594,6 +1601,7 @@ impl FemApp {
             // Al reabrir una galería se retoma por la última página vista.
             if let Some(&u) = self.eh_ultima.get(&p.id) {
                 self.movil.tira_salto = Some(u);
+                self.movil.tira_pin = None;
             }
         }
         self.eh_url = p.view.clone();
@@ -1722,7 +1730,10 @@ impl FemApp {
             if self.eh_pidiendo.len() >= EH_EN_VUELO {
                 break;
             }
-            if self.eh_cache.contains_key(&idx) || self.eh_pidiendo.contains(&idx) {
+            if self.eh_cache.contains_key(&idx)
+                || self.eh_pidiendo.contains(&idx)
+                || self.eh_fallos.contains(&idx)
+            {
                 continue;
             }
             let Some(url) = self.eh_urls.get(idx).cloned() else {
@@ -1752,6 +1763,7 @@ impl FemApp {
             if idx >= self.eh_urls.len()
                 || self.eh_cache.contains_key(&idx)
                 || self.eh_pidiendo.contains(&idx)
+                || self.eh_fallos.contains(&idx)
             {
                 continue;
             }
@@ -2039,6 +2051,7 @@ impl FemApp {
     /// visor y de la tira). Si aún no se conocen las URLs de esa página,
     /// se pide el siguiente bloque y el salto queda en espera.
     #[cfg(target_os = "android")]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn ir_a_pagina(&mut self, pag: usize) {
         let total = self.eh_total.unwrap_or(self.eh_urls.len()).max(1);
         let mut pag = pag.min(total - 1);
@@ -2056,6 +2069,7 @@ impl FemApp {
         self.movil.tira_sel = None;
         if self.tira_activa() {
             self.movil.tira_salto = Some(pag);
+            self.movil.tira_pin = None;
             if let Some(id) = self.eh_clave
                 && !self.eh_cache.contains_key(&pag)
                 && self.eh_pidiendo.insert(pag)
@@ -2072,6 +2086,28 @@ impl FemApp {
             return;
         }
         self.cargar_pagina_eh();
+    }
+
+    /// Vuelve a pedir una página que había fallado (toque en el hueco de
+    /// la tira o botón del visor).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn reintentar_pagina(&mut self, pag: usize) {
+        self.eh_fallos.remove(&pag);
+        let (Some(id), Some(url)) = (self.eh_clave, self.eh_urls.get(pag).cloned()) else {
+            return;
+        };
+        if self.eh_pidiendo.insert(pag) {
+            let _ = self.tx_view.send(ViewJob::EhImagen {
+                gen_id: self.gen_id,
+                id,
+                idx: pag,
+                url,
+            });
+        }
+        if !self.tira_activa() && self.eh_idx == pag {
+            self.full_loading = true;
+            self.status = format!("página {}…", pag + 1);
+        }
     }
 
     /// Pide el siguiente bloque de URLs de la galería abierta (si no hay
@@ -2117,6 +2153,7 @@ impl FemApp {
         self.eh_cache.clear();
         self.eh_visible = None;
         self.eh_pidiendo.clear();
+        self.eh_fallos.clear();
         self.eh_bloque_pidiendo = false;
         // Cerrar el visor corta la descarga completa (si se reabre la
         // galería, el ⤓ continúa donde estaba: lo hecho sigue en disco).

@@ -266,3 +266,13 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
 - [x] M37 — remate visual: fundido de página al aparecer (visor y tira),
       píldora que se desliza en la barra inferior, asa en las hojas y
       esquinas más suaves
+- [x] M38 — v0.9.1: **carga arreglada**. Cuando un nodo de imágenes de
+      E-Hentai está caído, la app reintenta con el token `nl` de la
+      propia página (antes se quedaba en «cargando» para siempre). Las
+      precargas van en paralelo (hasta 3) y la tira avisa con una
+      **pastilla «cargando n/9»** que desaparece al terminar y se oculta
+      en pantalla completa. Si una página falla de verdad, dice
+      «no se pudo cargar · toca para reintentar» en vez de dejar la
+      miniatura borrosa. El salto de la tira se mantiene fijo mientras
+      llegan las imágenes y abrir una tarjeta usa su **id**, no su
+      posición (si el listado se refresca, abre el contenido correcto)
