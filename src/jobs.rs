@@ -19,6 +19,9 @@ pub enum SearchJob {
         source: Source,
         tags: String,
         page: usize,
+        /// E-Hentai: cursor `next=` para pedir esta página (None si es la
+        /// primera o si hay que recorrer la cadena desde el principio).
+        cursor: Option<u64>,
         rating: Rating,
         sort: Sort,
     },
@@ -113,6 +116,9 @@ pub enum Msg {
     Posts {
         gen_id: u64,
         posts: Vec<Post>,
+        /// E-Hentai: cursor `next=` del bloque recibido (None = última
+        /// página o fuente que no usa cursor).
+        siguiente: Option<u64>,
     },
     Thumb {
         gen_id: u64,
@@ -578,7 +584,11 @@ pub fn spawn_search_thread(
                         .filter(|p| !p.thumb.is_empty())
                         .map(|p| (p.fuente, p.id, p.thumb.clone()))
                         .collect();
-                    let _ = tx.send(Msg::Posts { gen_id, posts });
+                    let _ = tx.send(Msg::Posts {
+                        gen_id,
+                        posts,
+                        siguiente: None,
+                    });
                     let (ctx2, tx2, agent2, live2) =
                         (ctx.clone(), tx.clone(), agent.clone(), live_gen.clone());
                     std::thread::spawn(move || {
@@ -591,16 +601,22 @@ pub fn spawn_search_thread(
                     source,
                     tags,
                     page,
+                    cursor,
                     rating,
                     sort,
-                } => match booru::fetch(&agent, source, &tags, page, rating, sort) {
-                    Ok(posts) => {
+                } => match booru::fetch_pagina(&agent, source, &tags, page, cursor, rating, sort) {
+                    Ok(pag) => {
+                        let posts = pag.posts;
                         let thumbs: Vec<(Source, u64, String)> = posts
                             .iter()
                             .filter(|p| !p.thumb.is_empty())
                             .map(|p| (p.fuente, p.id, p.thumb.clone()))
                             .collect();
-                        let _ = tx.send(Msg::Posts { gen_id, posts });
+                        let _ = tx.send(Msg::Posts {
+                            gen_id,
+                            posts,
+                            siguiente: pag.siguiente,
+                        });
                         let (ctx2, tx2, agent2, live2) =
                             (ctx.clone(), tx.clone(), agent.clone(), live_gen.clone());
                         std::thread::spawn(move || {
@@ -1009,6 +1025,43 @@ pub fn selftest() -> Result<()> {
         Sort::Reciente,
     )?;
     println!("E-Hentai: {} galerías", gals.len());
+    // Paginación: la segunda página se pide con el cursor `next=` real y
+    // debe traer galerías distintas de la primera.
+    let p0 = booru::fetch_pagina(
+        &a,
+        Source::EHentai,
+        "femboy",
+        0,
+        None,
+        Rating::Todo,
+        Sort::Reciente,
+    )?;
+    if let Some(cur) = p0.siguiente {
+        std::thread::sleep(PAUSA_EH);
+        let p1 = booru::fetch_pagina(
+            &a,
+            Source::EHentai,
+            "femboy",
+            1,
+            Some(cur),
+            Rating::Todo,
+            Sort::Reciente,
+        )?;
+        let nuevas = p1
+            .posts
+            .iter()
+            .filter(|p| !p0.posts.iter().any(|q| q.id == p.id))
+            .count();
+        println!(
+            "  página 2 (cursor {cur}): {} galerías, {nuevas} nuevas",
+            p1.posts.len()
+        );
+        if p1.posts.is_empty() || nuevas == 0 {
+            anyhow::bail!("la página 2 de E-Hentai no trajo galerías nuevas");
+        }
+    } else {
+        println!("  sin cursor de página siguiente");
+    }
     if let Some(g) = gals.first() {
         let html = fetch_text(&a, &g.view)?;
         let paginas = booru::parse_eh_paginas(&html);

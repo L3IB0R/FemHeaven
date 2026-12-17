@@ -13,9 +13,9 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 ## Descargar
 
-- **Linux (v0.9.4)** — clona el repo y ejecuta `./install.sh`, o baja el
+- **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.9.3)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.9.5)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -345,6 +345,12 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       miniatura borrosa. El salto de la tira se mantiene fijo mientras
       llegan las imágenes y abrir una tarjeta usa su **id**, no su
       posición (si el listado se refresca, abre el contenido correcto)
+- [x] M42 — v0.9.5: **paginación de E-Hentai arreglada** en Android y
+      Linux. El botón **«más resultados ›»** (y las flechas de página en
+      escritorio) oculta la tanda actual y muestra la siguiente: ahora se
+      pide con el cursor `next=` real de E-Hentai (el id de la última
+      galería del bloque) en vez de `next=25 * página`, que devolvía el
+      listado vacío. El botón se oculta cuando ya no hay más páginas
 - [x] M41 — v0.9.4 (Linux): **paridad de escritorio con Android**: el
       modo **Tira** (scroll vertical continuo de las páginas de E-Hentai),
       el carrusel **«seguir leyendo»** en el Feed y el ajuste **modo del

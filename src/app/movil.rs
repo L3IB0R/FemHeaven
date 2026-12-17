@@ -769,12 +769,13 @@ impl FemApp {
                         {
                             self.user_search(self.page - 1);
                         }
-                        if ui
-                            .add_sized(
-                                Vec2::new(ui.available_width(), 44.0),
-                                super::btn("más resultados ›"),
-                            )
-                            .clicked()
+                        if (self.store.perfil.fuente != Source::EHentai || self.eh_hay_mas)
+                            && ui
+                                .add_sized(
+                                    Vec2::new(ui.available_width(), 44.0),
+                                    super::btn("más resultados ›"),
+                                )
+                                .clicked()
                         {
                             self.user_search(self.page + 1);
                         }

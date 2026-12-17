@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::LazyLock;
 
-pub const UA: &str = "FemHeaven/0.9.4 (personal gallery)";
+pub const UA: &str = "FemHeaven/0.9.5 (personal gallery)";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
 pub enum Source {
@@ -325,6 +325,10 @@ static EH_S: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"href="(https://e-hentai\.org/s/[0-9a-f]+/\d+-\d+)""#).unwrap());
 /// Total de imágenes («Showing 1 - 20 of 53 images»).
 static EH_TOTAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)of (\d+) images").unwrap());
+/// Cursor de la página siguiente del listado (`href="…&next=4409842"`):
+/// E-Hentai no pagina por número, sino por el id de la última galería.
+static EH_NEXT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"href="[^"]*[?&](?:amp;)?next=(\d+)"#).unwrap());
 /// URL fresca de la imagen dentro de una página `/s/`.
 static EH_IMG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"id="img" src="([^"]+)""#).unwrap());
 /// Reintento de nodo (`onerror="… nl('40582-499274')"`): si el servidor
@@ -361,23 +365,42 @@ static EH_META_TAG_A: LazyLock<Regex> = LazyLock::new(|| {
 /// Cualquier etiqueta HTML (para limpiar textos de datos).
 static EH_HTML_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)<[^>]*>"#).unwrap());
 
-/// Busca en E-Hentai: una tarjeta por galería. `page` 0-based con bloques
-/// de 25 (`&next=`). El orden y el contenido «seguro» no son soportados
-/// por el servidor: `Rating::Seguro` se rechaza aquí mismo.
-pub fn fetch_ehentai(
+/// Una página de resultados de búsqueda junto con el cursor para pedir la
+/// siguiente (solo lo usa E-Hentai; en el resto de fuentes queda `None`).
+pub struct Pagina {
+    pub posts: Vec<Post>,
+    pub siguiente: Option<u64>,
+}
+
+/// URL de búsqueda de E-Hentai. `cursor` es el valor de `next=` tal cual
+/// lo da el servidor (id de la última galería del bloque anterior); un
+/// número de página no sirve: E-Hentai devolvería el listado vacío.
+fn eh_url(tags: &str, cursor: Option<u64>) -> String {
+    let t = tags.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut url = format!("https://e-hentai.org/?f_search={}", url_encode(&t));
+    if let Some(c) = cursor {
+        url.push_str(&format!("&next={c}"));
+    }
+    url
+}
+
+/// Cursor `next=` del enlace «Next >» del listado, si existe.
+pub fn parse_eh_siguiente(html: &str) -> Option<u64> {
+    EH_NEXT.captures(html)?.get(1)?.as_str().parse().ok()
+}
+
+/// Pide un bloque de 25 galerías a E-Hentai. Sin cursor es la primera
+/// página; con cursor, la siguiente a ese bloque.
+pub fn fetch_ehentai_pagina(
     agent: &ureq::Agent,
     tags: &str,
-    page: usize,
+    cursor: Option<u64>,
     rating: Rating,
-) -> Result<Vec<Post>> {
+) -> Result<Pagina> {
     if rating == Rating::Seguro {
         anyhow::bail!("E-Hentai es solo contenido adulto: elige «todo» en contenido");
     }
-    let t = tags.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut url = format!("https://e-hentai.org/?f_search={}", url_encode(&t));
-    if page > 0 {
-        url.push_str(&format!("&next={}", 25 * page));
-    }
+    let url = eh_url(tags, cursor);
     let html = agent
         .get(&url)
         .set("User-Agent", UA)
@@ -385,7 +408,71 @@ pub fn fetch_ehentai(
         .with_context(|| "búsqueda en E-Hentai")?
         .into_string()
         .context("HTML de E-Hentai")?;
-    Ok(parse_eh_busqueda(&html))
+    Ok(Pagina {
+        posts: parse_eh_busqueda(&html),
+        siguiente: parse_eh_siguiente(&html),
+    })
+}
+
+/// Camino de compatibilidad: devuelve la página `page` (0-based). Si no
+/// hay cursor conocido para ella, avanza siguiendo los enlaces `next`.
+pub fn fetch_ehentai(
+    agent: &ureq::Agent,
+    tags: &str,
+    page: usize,
+    rating: Rating,
+) -> Result<Vec<Post>> {
+    if page == 0 {
+        return Ok(fetch_ehentai_pagina(agent, tags, None, rating)?.posts);
+    }
+    let mut pag = fetch_ehentai_pagina(agent, tags, None, rating)?;
+    for _ in 1..=page {
+        let Some(c) = pag.siguiente else {
+            return Ok(Vec::new());
+        };
+        pag = fetch_ehentai_pagina(agent, tags, Some(c), rating)?;
+    }
+    Ok(pag.posts)
+}
+
+/// Como `fetch`, pero acepta el cursor de la página pedida (E-Hentai) y
+/// devuelve el cursor de la siguiente. Para el resto de fuentes se comporta
+/// igual que `fetch`.
+pub fn fetch_pagina(
+    agent: &ureq::Agent,
+    source: Source,
+    tags: &str,
+    page: usize,
+    cursor: Option<u64>,
+    rating: Rating,
+    sort: Sort,
+) -> Result<Pagina> {
+    if source != Source::EHentai {
+        let posts = fetch(agent, source, tags, page, rating, sort)?;
+        return Ok(Pagina {
+            posts,
+            siguiente: None,
+        });
+    }
+    if page == 0 {
+        return fetch_ehentai_pagina(agent, tags, None, rating);
+    }
+    if let Some(c) = cursor {
+        return fetch_ehentai_pagina(agent, tags, Some(c), rating);
+    }
+    // Salto directo a una página sin cursor guardado: hay que recorrer
+    // la cadena de `next` desde la primera hasta llegar a ella.
+    let mut pag = fetch_ehentai_pagina(agent, tags, None, rating)?;
+    for _ in 1..=page {
+        let Some(c) = pag.siguiente else {
+            return Ok(Pagina {
+                posts: Vec::new(),
+                siguiente: None,
+            });
+        };
+        pag = fetch_ehentai_pagina(agent, tags, Some(c), rating)?;
+    }
+    Ok(pag)
 }
 
 /// Parsea el listado de búsqueda: devuelve una galería por fila.
@@ -852,6 +939,23 @@ mod tests {
         assert_eq!(paginas[0], "https://e-hentai.org/s/02f6854f8b/4357143-1");
         assert_eq!(paginas[2], "https://e-hentai.org/s/9e2b218ba1/4357143-3");
         assert_eq!(parse_eh_total(html), Some(53));
+    }
+
+    /// E-Hentai pagina con un cursor (`next=<id de la última galería>`),
+    /// no con un número de página: la URL debe llevar el cursor tal cual.
+    #[test]
+    fn eh_paginacion_por_cursor() {
+        let html =
+            r#"<a href="https://e-hentai.org/?f_search=femboy&amp;next=4409842">Next &gt;</a>"#;
+        assert_eq!(parse_eh_siguiente(html), Some(4409842));
+        assert_eq!(parse_eh_siguiente("<a>sin paginación</a>"), None);
+        let primera = eh_url("femboy language:spanish", None);
+        assert!(primera.starts_with("https://e-hentai.org/?f_search="));
+        assert!(!primera.contains("next="), "{primera}");
+        let segunda = eh_url("femboy language:spanish", Some(4409842));
+        assert!(segunda.ends_with("&next=4409842"), "{segunda}");
+        // Nunca el viejo `next=25 * página`, que E-Hentai devolvía vacío.
+        assert!(!segunda.contains("next=25"), "{segunda}");
     }
 
     /// La URL de imagen se extrae en el momento: lleva keystamp y caduca,

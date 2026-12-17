@@ -360,6 +360,11 @@ pub struct FemApp {
     thumb_gen: u64,
     tags: String,
     page: usize,
+    /// Cursores `next=` de E-Hentai por página de búsqueda: el índice es la
+    /// página que se pide con ese cursor (0 = primera, sin cursor).
+    eh_cursors: Vec<Option<u64>>,
+    /// La búsqueda actual tiene una página siguiente (E-Hentai).
+    eh_hay_mas: bool,
     posts: Vec<Post>,
     busy: bool,
     thumbs: HashMap<(Source, u64), Tex>,
@@ -604,6 +609,8 @@ impl FemApp {
             thumb_gen: 0,
             tags,
             page: 0,
+            eh_cursors: Vec::new(),
+            eh_hay_mas: true,
             posts: Vec::new(),
             busy: false,
             thumbs: HashMap::new(),
@@ -858,6 +865,18 @@ impl FemApp {
         }
         self.gen_id = self.live_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.page = page;
+        // Búsqueda nueva: se olvidan los cursores de la anterior. Al pasar
+        // de página se conservan para reutilizar el `next=` ya conocido.
+        if page == 0 {
+            self.eh_cursors.clear();
+            self.eh_cursors.push(None);
+            self.eh_hay_mas = true;
+        }
+        let cursor = if self.store.perfil.fuente == Source::EHentai {
+            self.eh_cursors.get(page).copied().flatten()
+        } else {
+            None
+        };
         self.busy = true;
         self.focus = 0;
         self.focus_scroll = true;
@@ -873,6 +892,7 @@ impl FemApp {
             source: self.store.perfil.fuente,
             tags,
             page,
+            cursor,
             rating: self.store.perfil.contenido,
             sort: self.store.perfil.orden,
         };
@@ -885,7 +905,7 @@ impl FemApp {
         let debug = std::env::var_os("FH_DEBUG").is_some();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Posts { gen_id, posts } if gen_id == self.feed_gen => {
+                Msg::Posts { gen_id, posts, .. } if gen_id == self.feed_gen => {
                     self.busy = false;
                     let posts = self.filtrar_avanzada(posts);
                     let n = posts.len();
@@ -897,14 +917,31 @@ impl FemApp {
                     };
                     self.evict_thumbs();
                 }
-                Msg::Posts { gen_id, posts } if gen_id == self.gen_id => {
+                Msg::Posts {
+                    gen_id,
+                    posts,
+                    siguiente,
+                } if gen_id == self.gen_id => {
                     self.busy = false;
                     let posts = self.filtrar_avanzada(posts);
                     let n = posts.len();
                     if debug {
-                        eprintln!("[fh] posts: {n} (página {})", self.page + 1);
+                        eprintln!(
+                            "[fh] posts: {n} (página {}) cursor={siguiente:?}",
+                            self.page + 1
+                        );
                     }
                     self.posts = posts;
+                    if self.store.perfil.fuente == Source::EHentai {
+                        let idx = self.page + 1;
+                        if self.eh_cursors.len() <= idx {
+                            self.eh_cursors.resize(idx + 1, None);
+                        }
+                        self.eh_cursors[idx] = siguiente;
+                        self.eh_hay_mas = siguiente.is_some();
+                    } else {
+                        self.eh_hay_mas = true;
+                    }
                     self.status = if n == 0 {
                         "sin resultados — prueba otros tags".into()
                     } else {
@@ -3278,7 +3315,9 @@ impl FemApp {
             if ui.button("<").clicked() && self.page > 0 {
                 self.user_search(self.page - 1);
             }
-            if ui.button(">").clicked() {
+            if ui.button(">").clicked()
+                && (self.store.perfil.fuente != Source::EHentai || self.eh_hay_mas)
+            {
                 self.user_search(self.page + 1);
             }
             ui.label(format!("pág {}", self.page + 1));
@@ -3605,7 +3644,7 @@ impl FemApp {
                 Color32::from_rgb(178, 174, 192),
             );
             ui.allocate_rect(rect, Sense::hover());
-            if page_next {
+            if page_next && (self.store.perfil.fuente != Source::EHentai || self.eh_hay_mas) {
                 self.user_search(self.page + 1);
             } else if page_prev && self.page > 0 {
                 self.user_search(self.page - 1);
@@ -3716,7 +3755,7 @@ impl FemApp {
         if let Some(i) = fav {
             self.toggle_fav(i);
         }
-        if page_next {
+        if page_next && (self.store.perfil.fuente != Source::EHentai || self.eh_hay_mas) {
             self.user_search(self.page + 1);
         } else if page_prev && self.page > 0 {
             self.user_search(self.page - 1);
