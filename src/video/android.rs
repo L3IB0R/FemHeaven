@@ -137,6 +137,12 @@ fn global(env: &jni::JNIEnv, obj: jni::objects::JObject) -> Result<jni::objects:
         .map_err(|e| anyhow!("JNI global ref: {e}"))
 }
 
+fn limpiar_excepcion(env: &mut jni::JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn mandar_preparacion<T>(tx: &SyncSender<T>, mut msg: T, ctx: &egui::Context) -> bool {
     loop {
         match tx.try_send(msg) {
@@ -790,6 +796,7 @@ fn dibujar(
     let mut mtx = [0f32; 16];
     let res = jni_con(|env| {
         let _ = env.call_method(g.surface_texture.as_obj(), "updateTexImage", "()V", &[]);
+        limpiar_excepcion(env);
         let arr = env.new_float_array(16)?;
         let arr_obj = jni::objects::JObject::from(arr);
         let _ = env.call_method(
@@ -798,21 +805,26 @@ fn dibujar(
             "([F)V",
             &[jni::objects::JValue::Object(&arr_obj)],
         )?;
+        limpiar_excepcion(env);
         // SAFETY: arr_obj es el mismo array; recuperamos la referencia Java.
         let arr = unsafe { jni::objects::JFloatArray::from_raw(arr_obj.into_raw()) };
-        env.get_float_array_region(&arr, 0, &mut mtx)?;
+        let _ = env.get_float_array_region(&arr, 0, &mut mtx);
+        limpiar_excepcion(env);
         let dur_ms = env
-            .call_method(g.player.as_obj(), "getDuration", "()I", &[])?
-            .i()
+            .call_method(g.player.as_obj(), "getDuration", "()I", &[])
+            .and_then(|v| v.i())
             .unwrap_or(0);
+        limpiar_excepcion(env);
         let w = env
-            .call_method(g.player.as_obj(), "getVideoWidth", "()I", &[])?
-            .i()
+            .call_method(g.player.as_obj(), "getVideoWidth", "()I", &[])
+            .and_then(|v| v.i())
             .unwrap_or(0);
+        limpiar_excepcion(env);
         let h = env
-            .call_method(g.player.as_obj(), "getVideoHeight", "()I", &[])?
-            .i()
+            .call_method(g.player.as_obj(), "getVideoHeight", "()I", &[])
+            .and_then(|v| v.i())
             .unwrap_or(0);
+        limpiar_excepcion(env);
         Ok((dur_ms, w, h))
     });
     if let Ok((dur_ms, vw, vh)) = res {
