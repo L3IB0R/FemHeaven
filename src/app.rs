@@ -2870,29 +2870,20 @@ impl FemApp {
 
     /// Arranca la reproducción **dentro** de la app (sin ventanas externas).
     fn iniciar_video(&mut self, p: &Post) {
-        // En Android no hay ffmpeg/mpv: el vídeo se abrirá con el
-        // reproductor del teléfono (hito M31), no dentro de la app.
-        #[cfg(target_os = "android")]
-        {
-            self.video = None;
-            self.status = format!("vídeo #{}: se abrirá con el reproductor del teléfono", p.id);
+        let url = p.save_url().to_string();
+        if url.is_empty() {
+            self.status = "este vídeo no tiene archivo".into();
+            return;
         }
-        #[cfg(not(target_os = "android"))]
-        {
-            let url = p.save_url().to_string();
-            if url.is_empty() {
-                self.status = "este vídeo no tiene archivo".into();
-                return;
-            }
-            // El vídeo se reproduce DENTRO de la aplicación (sin ventanas).
-            self.status = format!("preparando vídeo #{}…", p.id);
-            self.video = Some(crate::video::Reproductor::arrancar(
-                p.id,
-                self.agent.clone(),
-                url,
-                self.ctx.clone(),
-            ));
-        }
+        // El vídeo se reproduce DENTRO de la aplicación (sin ventanas).
+        // Android usa MediaPlayer+SurfaceTexture; escritorio usa ffmpeg.
+        self.status = format!("preparando vídeo #{}…", p.id);
+        self.video = Some(crate::video::Reproductor::arrancar(
+            p.id,
+            self.agent.clone(),
+            url,
+            self.ctx.clone(),
+        ));
     }
 
     /// Corta el vídeo interno (al cerrar el visor o cambiar de post).
@@ -3000,6 +2991,28 @@ impl FemApp {
             && let Some(bytes) = self.full_bytes.clone()
         {
             match jobs::write_picture(&bytes, &base) {
+                Ok(msg) => {
+                    self.store.perfil.stats.guardadas += 1;
+                    self.store.save_perfil();
+                    self.status = msg;
+                }
+                Err(e) => self.status = format!("error al guardar: {e:#}"),
+            }
+            return;
+        }
+        // Vídeo ya descargado en caché: lo guardamos sin volver a bajarlo.
+        if p.is_video
+            && let Some(ruta) = self
+                .video
+                .as_ref()
+                .filter(|v| v.id == p.id)
+                .and_then(|v| v.local())
+            && ruta.exists()
+        {
+            match std::fs::read(&ruta)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| jobs::write_picture(&b, &base))
+            {
                 Ok(msg) => {
                     self.store.perfil.stats.guardadas += 1;
                     self.store.save_perfil();

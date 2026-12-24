@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.9.5)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.9.6)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.

@@ -994,7 +994,7 @@ impl FemApp {
             self.full_id = Some((p.fuente, p.id));
             self.zoom = 1.0;
             self.pan = Vec2::ZERO;
-            self.status = "vídeo: se abrirá con el reproductor del teléfono".into();
+            self.iniciar_video(&p);
         } else if p.fuente == Source::EHentai {
             // E-Hentai: antes de abrir, vista previa con sus datos.
             self.abrir_vista_eh(&p);
@@ -1627,9 +1627,14 @@ impl FemApp {
         let p = self.active_list()[idx].clone();
         let accent = self.accent;
 
-        // Vídeo interno (escritorio) no aplica: se corta cualquier resto.
-        if self.video.is_some() {
+        // Vídeo interno: se mantiene vivo para el post actual.
+        if !p.is_video {
+            if self.video.is_some() {
+                self.detener_video();
+            }
+        } else if !self.video.as_ref().is_some_and(|v| v.id == p.id) {
             self.detener_video();
+            self.iniciar_video(&p);
         }
 
         let area = ui.ctx().content_rect();
@@ -1708,11 +1713,176 @@ impl FemApp {
             }
         }
 
-        // ---- imagen / carátula / spinner ----
+        // ---- vídeo / imagen / carátula / spinner ----
         let frame = self.zoom;
         let mut mostrar_caratula = false;
         if p.is_video {
-            mostrar_caratula = true;
+            let ctx = self.ctx.clone();
+            if let Some(v) = &mut self.video {
+                v.pump(&ctx);
+                v.tick();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+
+            let listo = self.video.as_ref().is_some_and(|v| v.archivo_listo());
+            let bajando = self.video.as_ref().and_then(|v| v.bajando);
+            let estado = self
+                .video
+                .as_ref()
+                .map(|v| v.estado.clone())
+                .unwrap_or_default();
+
+            if listo {
+                #[cfg(target_os = "android")]
+                if let Some(v) = &mut self.video {
+                    v.pintar(ui, area);
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    // Escritorio usa el visor de escritorio; aquí mostramos carátula.
+                    mostrar_caratula = true;
+                }
+            } else {
+                mostrar_caratula = true;
+                let sp = Rect::from_center_size(
+                    area.center() + Vec2::new(0.0, -28.0),
+                    Vec2::splat(30.0),
+                );
+                ui.put(sp, egui::Spinner::new().size(30.0));
+                let txt = if estado.is_empty() {
+                    "preparando el vídeo…".into()
+                } else {
+                    estado
+                };
+                ui.painter().text(
+                    area.center() + Vec2::new(0.0, 22.0),
+                    Align2::CENTER_CENTER,
+                    txt,
+                    FontId::proportional(16.0),
+                    Color32::GRAY,
+                );
+                if let Some((hechas, total)) = bajando {
+                    let w = (area.width() - 80.0).min(320.0);
+                    let bar = Rect::from_center_size(
+                        area.center() + Vec2::new(0.0, 52.0),
+                        Vec2::new(w, 10.0),
+                    );
+                    ui.painter()
+                        .rect_filled(bar, 5.0, Color32::from_white_alpha(45));
+                    if total > 0 {
+                        let frac = (hechas as f32 / total as f32).clamp(0.0, 1.0);
+                        let f = Rect::from_min_size(bar.min, Vec2::new(w * frac, bar.height()));
+                        ui.painter().rect_filled(f, 5.0, accent);
+                        ui.painter().text(
+                            bar.center() + Vec2::new(0.0, 14.0),
+                            Align2::CENTER_TOP,
+                            format!("{}%", (frac * 100.0).round() as u32),
+                            FontId::proportional(13.0),
+                            Color32::LIGHT_GRAY,
+                        );
+                    }
+                }
+            }
+
+            // Controles del vídeo (encima de las barras).
+            if self.movil.barras && listo {
+                let mut toggle = false;
+                let mut mute_click = false;
+                let mut seek_to: Option<f32> = None;
+                let (dur, pos, playing, muted) = match &self.video {
+                    Some(v) => (v.dur, v.pos, v.playing, v.muted),
+                    None => (0.0, 0.0, false, false),
+                };
+                let ctl_h = 52.0;
+                let ctl = Rect::from_min_size(
+                    Pos2::new(area.left(), area.bottom() - 64.0 - ctl_h),
+                    Vec2::new(area.width(), ctl_h),
+                );
+                ui.painter()
+                    .rect_filled(ctl, 0.0, Color32::from_black_alpha(185));
+                let r = Rect::from_min_size(
+                    Pos2::new(ctl.left() + 10.0, ctl.top() + 8.0),
+                    Vec2::new(84.0, 36.0),
+                );
+                let icon = if playing { "⏸ pausa" } else { "▶ play" };
+                let b = ui.put(
+                    r,
+                    egui::Button::new(RichText::new(icon).size(15.0).color(Color32::WHITE))
+                        .fill(Color32::from_black_alpha(120))
+                        .stroke(Stroke::new(1.0, accent))
+                        .corner_radius(10.0),
+                );
+                toggle = b.clicked();
+                let r = Rect::from_min_size(
+                    Pos2::new(ctl.left() + 102.0, ctl.top() + 8.0),
+                    Vec2::new(44.0, 36.0),
+                );
+                let icon = if muted { "🔇" } else { "🔊" };
+                let b = ui.put(
+                    r,
+                    egui::Button::new(RichText::new(icon).size(16.0))
+                        .fill(Color32::from_black_alpha(120))
+                        .stroke(Stroke::new(1.0, accent))
+                        .corner_radius(10.0),
+                );
+                mute_click = b.clicked();
+                let bar = Rect::from_min_max(
+                    Pos2::new(ctl.left() + 156.0, ctl.center().y - 6.0),
+                    Pos2::new(ctl.right() - 110.0, ctl.center().y + 6.0),
+                );
+                ui.painter()
+                    .rect_filled(bar, 6.0, Color32::from_white_alpha(45));
+                let frac = if dur > 0.0 {
+                    (pos / dur).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if frac > 0.0 {
+                    let fill = Rect::from_min_max(
+                        bar.min,
+                        Pos2::new(bar.left() + bar.width() * frac, bar.max.y),
+                    );
+                    ui.painter().rect_filled(fill, 6.0, accent);
+                }
+                let br = ui.allocate_rect(bar.expand(8.0), Sense::click_and_drag());
+                if (br.clicked() || br.dragged()) && dur > 0.0 {
+                    if let Some(pt) = br.interact_pointer_pos() {
+                        let f = ((pt.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+                        seek_to = Some(f * dur);
+                    }
+                }
+                let t = format!(
+                    "{}/{}",
+                    super::mmss(pos),
+                    if dur > 0.0 {
+                        super::mmss(dur)
+                    } else {
+                        "--:--".into()
+                    }
+                );
+                ui.painter().text(
+                    Pos2::new(bar.right() + 10.0, ctl.center().y),
+                    Align2::LEFT_CENTER,
+                    t,
+                    FontId::proportional(14.0),
+                    Color32::WHITE,
+                );
+                if let Some(s) = seek_to {
+                    if let Some(v) = &mut self.video {
+                        v.buscar(s);
+                    }
+                }
+                if mute_click {
+                    if let Some(v) = &mut self.video {
+                        v.set_muted(!v.muted);
+                    }
+                }
+                if toggle {
+                    if let Some(v) = &mut self.video {
+                        v.play_pause();
+                    }
+                }
+            }
         } else if let Some(t) = &self.full {
             let (w, h) = (t.w as f32, t.h as f32);
             if w > 0.0 && h > 0.0 {
@@ -1793,38 +1963,6 @@ impl FemApp {
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::from_white_alpha(235),
                     );
-                }
-            }
-            if p.is_video {
-                let url = p.save_url().to_string();
-                let r = Rect::from_center_size(
-                    area.center() + Vec2::new(0.0, 96.0),
-                    Vec2::new(240.0, 52.0),
-                );
-                let b = ui.put(
-                    r,
-                    egui::Button::new(
-                        RichText::new("▶  abrir vídeo")
-                            .size(17.0)
-                            .color(Color32::WHITE),
-                    )
-                    .fill(accent.gamma_multiply(0.35))
-                    .stroke(Stroke::new(1.0, accent))
-                    .corner_radius(14.0),
-                );
-                if b.clicked() {
-                    if url.is_empty() {
-                        self.status = "este vídeo no tiene archivo".into();
-                    } else {
-                        // Se descarga en segundo plano y se abre desde la
-                        // Galería: varios CDN rechazan al reproductor.
-                        let _ = self.tx_view.send(crate::jobs::ViewJob::VideoFuera {
-                            gen_id: self.gen_id,
-                            url,
-                            base: self.file_base(&p),
-                        });
-                        self.status = "bajando el vídeo…".into();
-                    }
                 }
             }
         }

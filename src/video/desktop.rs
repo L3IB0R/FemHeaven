@@ -122,6 +122,10 @@ impl Reproductor {
         self.archivo.clone()
     }
 
+    pub fn archivo_listo(&self) -> bool {
+        self.archivo.is_some()
+    }
+
     /// Trae a la interfaz los mensajes pendientes y actualiza la textura.
     pub fn pump(&mut self, ctx: &egui::Context) {
         let mut iter = 0u64;
