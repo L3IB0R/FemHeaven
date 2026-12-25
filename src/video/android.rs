@@ -17,11 +17,6 @@ use eframe::egui::mutex::Mutex as EguiMutex;
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 
-fn debug() -> bool {
-    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *D.get_or_init(|| std::env::var_os("FH_DEBUG").is_some())
-}
-
 pub enum VMsg {
     Estado(String),
     Progreso {
@@ -52,28 +47,6 @@ struct GlVideo {
     surface_texture: jni::objects::GlobalRef,
     surface: jni::objects::GlobalRef,
     player: jni::objects::GlobalRef,
-    /// El MediaPlayer ya recibió setDataSource+prepare+start.
-    listo: bool,
-}
-
-impl GlVideo {
-    unsafe fn destroy(&mut self, gl: &glow::Context) {
-        unsafe {
-            gl.delete_program(self.program);
-            gl.delete_vertex_array(self.vao);
-            gl.delete_buffer(self.vbo);
-            gl.delete_texture(self.tex);
-        }
-        // Los objetos Java se sueltan al dropear los GlobalRef; antes
-        // liberamos el MediaPlayer para que no siga sonando.
-        let _ = jni_con(|env| {
-            let _ = env.call_method(self.player.as_obj(), "stop", "()V", &[]);
-            let _ = env.call_method(self.player.as_obj(), "release", "()V", &[]);
-            let _ = env.call_method(self.surface.as_obj(), "release", "()V", &[]);
-            let _ = env.call_method(self.surface_texture.as_obj(), "release", "()V", &[]);
-            Ok(())
-        });
-    }
 }
 
 struct Compartido {
@@ -111,9 +84,7 @@ pub struct Reproductor {
     pub muted: bool,
     pub estado: String,
     pub bajando: Option<(u64, u64)>,
-    prog_log: i32,
 
-    ctx: egui::Context,
     rx: Receiver<VMsg>,
     archivo: Option<PathBuf>,
     compartido: Arc<Compartido>,
@@ -129,6 +100,8 @@ where
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| anyhow!("JNI: no pude adjuntar el hilo: {e}"))?;
+    // Red de seguridad: nunca entrar a JNI con una excepción pendiente.
+    limpiar_excepcion(&mut env);
     f(&mut env)
 }
 
@@ -141,6 +114,79 @@ fn limpiar_excepcion(env: &mut jni::JNIEnv) {
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }
+}
+
+/// Toma la excepción Java pendiente (si la hay), la limpia y devuelve su
+/// texto. Si no se limpia, cualquier `FindClass` posterior aborta el proceso.
+fn tomar_excepcion(env: &mut jni::JNIEnv) -> Option<String> {
+    if !env.exception_check().unwrap_or(false) {
+        return None;
+    }
+    let ex = env.exception_occurred().ok();
+    limpiar_excepcion(env);
+    let mut msg = "excepción de Java".to_string();
+    if let Some(ex) = ex {
+        let r = env.call_method(&ex, "toString", "()Ljava/lang/String;", &[]);
+        limpiar_excepcion(env);
+        if let Ok(v) = r {
+            if let Ok(o) = v.l() {
+                let js = jni::objects::JString::from(o);
+                if let Ok(s) = env.get_string(&js) {
+                    msg = s.to_string_lossy().into_owned();
+                }
+                limpiar_excepcion(env);
+            }
+        }
+    }
+    Some(msg)
+}
+
+/// Convierte un resultado JNI en `anyhow::Result` dejando SIEMPRE el hilo sin
+/// excepción pendiente. `jni 0.21` devuelve `JavaException` sin limpiarla;
+/// aquí se toma su mensaje, se limpia y se devuelve un error legible.
+fn jni_paso<T>(env: &mut jni::JNIEnv, r: jni::errors::Result<T>, que: &str) -> Result<T> {
+    match r {
+        Ok(v) => {
+            if let Some(e) = tomar_excepcion(env) {
+                bail!("{que}: {e}");
+            }
+            Ok(v)
+        }
+        Err(jni::errors::Error::JavaException) => {
+            let e = tomar_excepcion(env).unwrap_or_else(|| "excepción de Java".into());
+            bail!("{que}: {e}");
+        }
+        Err(e) => {
+            limpiar_excepcion(env);
+            bail!("{que}: {e}");
+        }
+    }
+}
+
+/// Igual que [`jni_paso`], pero para llamadas que devuelven algo que no nos
+/// importa si falla (pausa, volumen, liberar…): nunca deja excepción pendiente.
+fn jni_ignorar<T>(env: &mut jni::JNIEnv, r: jni::errors::Result<T>, que: &str) {
+    let _ = jni_paso(env, r, que);
+}
+
+/// Suelta un MediaPlayer y su Surface/SurfaceTexture por JNI sin dejar
+/// excepciones pendientes (p. ej. si `prepare` falló antes).
+fn soltar_reproductor(
+    env: &mut jni::JNIEnv,
+    player: &jni::objects::GlobalRef,
+    surface: &jni::objects::GlobalRef,
+    surface_texture: &jni::objects::GlobalRef,
+) {
+    limpiar_excepcion(env);
+    let r = env.call_method(player.as_obj(), "stop", "()V", &[]);
+    jni_ignorar(env, r, "stop");
+    let r = env.call_method(player.as_obj(), "release", "()V", &[]);
+    jni_ignorar(env, r, "release");
+    let r = env.call_method(surface.as_obj(), "release", "()V", &[]);
+    jni_ignorar(env, r, "surface.release");
+    let r = env.call_method(surface_texture.as_obj(), "release", "()V", &[]);
+    jni_ignorar(env, r, "surfacetexture.release");
+    limpiar_excepcion(env);
 }
 
 fn mandar_preparacion<T>(tx: &SyncSender<T>, mut msg: T, ctx: &egui::Context) -> bool {
@@ -177,7 +223,6 @@ impl Reproductor {
         std::thread::spawn(move || preparar(&agent, &url, &tx2, &ctx2, &comp2));
         Self {
             id,
-            ctx,
             rx,
             tex: None,
             w: 0,
@@ -188,7 +233,6 @@ impl Reproductor {
             muted: false,
             estado: "descargando el vídeo…".into(),
             bajando: None,
-            prog_log: -1,
             archivo: None,
             compartido,
             t_tick: Instant::now(),
@@ -214,20 +258,8 @@ impl Reproductor {
                 VMsg::Estado(e) => self.estado = e,
                 VMsg::Progreso { hechas, total } => {
                     self.bajando = Some((hechas, total));
-                    if let Some(pct) = (hechas * 100).checked_div(total.max(1)) {
-                        let pct = pct as i32;
-                        if pct / 10 != self.prog_log / 10 {
-                            self.prog_log = pct;
-                            if debug() {
-                                eprintln!("[fh] vídeo android: bajando {pct}%");
-                            }
-                        }
-                    }
                 }
                 VMsg::Listo { w, h, dur, archivo } => {
-                    if debug() {
-                        eprintln!("[fh] vídeo android listo: {w}x{h}, {dur:.1}s");
-                    }
                     self.w = w;
                     self.h = h;
                     self.dur = dur;
@@ -237,9 +269,6 @@ impl Reproductor {
                     self.t_tick = Instant::now();
                 }
                 VMsg::Error(e) => {
-                    if debug() {
-                        eprintln!("[fh] vídeo android error: {e}");
-                    }
                     self.estado = e;
                     self.bajando = None;
                     self.playing = false;
@@ -256,9 +285,12 @@ impl Reproductor {
         if dur_ms > 0 {
             self.dur = dur_ms as f32 / 1000.0;
         }
-        if let Some(e) = self.compartido.error.lock().unwrap().clone() {
-            self.estado = e;
-            self.playing = false;
+        if self.estado.is_empty() {
+            if let Some(e) = self.compartido.error.lock().unwrap().clone() {
+                self.estado = e;
+                self.playing = false;
+                self.bajando = None;
+            }
         }
         ctx.request_repaint_after(Duration::from_millis(33));
     }
@@ -348,25 +380,13 @@ impl Drop for Reproductor {
         // recursos: los marcamos como muertos y el siguiente paint no haría nada.
         // Para soltar ahora el MediaPlayer (y parar el audio) lo hacemos por JNI.
         let glv = self.compartido.gl.lock().take();
-        if let Some(mut g) = glv {
+        if let Some(g) = glv {
             // No tenemos el gl aquí de forma segura; soltamos Java y dejamos que
             // los IDs GL se filtren hasta el cierre (el visor se usa poco).
             let _ = jni_con(|env| {
-                let _ = env.call_method(g.player.as_obj(), "stop", "()V", &[]);
-                let _ = env.call_method(g.player.as_obj(), "release", "()V", &[]);
-                let _ = env.call_method(g.surface.as_obj(), "release", "()V", &[]);
-                let _ = env.call_method(g.surface_texture.as_obj(), "release", "()V", &[]);
+                soltar_reproductor(env, &g.player, &g.surface, &g.surface_texture);
                 Ok(())
             });
-            // Evita doble liberación Java en el destructor del GlVideo.
-            // Los recursos GL se pierden; aceptable para un visor efímero.
-            std::mem::forget(g.tex);
-            std::mem::forget(g.program);
-            std::mem::forget(g.vao);
-            std::mem::forget(g.vbo);
-            std::mem::forget(g.surface_texture);
-            std::mem::forget(g.surface);
-            std::mem::forget(g.player);
         }
     }
 }
@@ -466,6 +486,9 @@ fn descargar(
             }
         }
     }
+    // Ciertos MP4 (marca iso5 con ctts de flags raros) hacen que el extractor
+    // de Android los rechace; se normalizan antes de darlos por buenos.
+    let _ = super::mp4fix::normalizar(&tmp);
     std::fs::rename(&tmp, &dest).context("no pude guardar el vídeo")?;
     Ok(dest)
 }
@@ -486,10 +509,7 @@ fn asegurar_gl(gl: &glow::Context, comp: &Compartido, playing: bool, muted: bool
         match crear_gl(gl, &archivo, playing, muted, comp) {
             Ok(g) => *guard = Some(g),
             Err(e) => {
-                let msg = format!("no pude reproducir este vídeo: {e:#}");
-                if debug() {
-                    eprintln!("[fh] vídeo android gl init: {msg}");
-                }
+                let msg = format!("No pude reproducir este vídeo: {e}");
                 *comp.error.lock().unwrap() = Some(msg);
                 comp.vivo.store(false, Ordering::Relaxed);
                 return;
@@ -507,23 +527,25 @@ fn asegurar_gl(gl: &glow::Context, comp: &Compartido, playing: bool, muted: bool
     };
     let _ = jni_con(|env| {
         if let Some(ms) = seek {
-            let _ = env.call_method(
+            let r = env.call_method(
                 g.player.as_obj(),
                 "seekTo",
                 "(I)V",
                 &[jni::objects::JValue::Int(ms)],
             );
+            jni_ignorar(env, r, "seekTo");
         }
         if let Some(p) = play {
-            if p {
-                let _ = env.call_method(g.player.as_obj(), "start", "()V", &[]);
+            let r = if p {
+                env.call_method(g.player.as_obj(), "start", "()V", &[])
             } else {
-                let _ = env.call_method(g.player.as_obj(), "pause", "()V", &[]);
-            }
+                env.call_method(g.player.as_obj(), "pause", "()V", &[])
+            };
+            jni_ignorar(env, r, if p { "start" } else { "pause" });
         }
         if let Some(m) = mute {
             let vol = if m { 0.0f32 } else { 1.0f32 };
-            let _ = env.call_method(
+            let r = env.call_method(
                 g.player.as_obj(),
                 "setVolume",
                 "(FF)V",
@@ -532,14 +554,7 @@ fn asegurar_gl(gl: &glow::Context, comp: &Compartido, playing: bool, muted: bool
                     jni::objects::JValue::Float(vol),
                 ],
             );
-        }
-        // Actualizar duración/tamaño reales.
-        if let Ok(d) = env.call_method(g.player.as_obj(), "getDuration", "()I", &[]) {
-            let ms = d.i().unwrap_or(0);
-            if ms > 0 {
-                // no tocamos dur aquí directamente; la UI usa pos local.
-                let _ = ms;
-            }
+            jni_ignorar(env, r, "setVolume");
         }
         Ok(())
     });
@@ -553,16 +568,37 @@ fn crear_gl(
     comp: &Compartido,
 ) -> Result<GlVideo> {
     unsafe {
-        let tex = gl.create_texture().map_err(|e| anyhow!("{e}"))?;
+        let tex = gl.create_texture().map_err(|e| anyhow!("textura: {e}"))?;
         gl.bind_texture(OES, Some(tex));
         gl.tex_parameter_i32(OES, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
         gl.tex_parameter_i32(OES, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
         gl.tex_parameter_i32(OES, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
         gl.tex_parameter_i32(OES, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
 
-        let program = compilar_programa(gl)?;
-        let vao = gl.create_vertex_array().map_err(|e| anyhow!("{e}"))?;
-        let vbo = gl.create_buffer().map_err(|e| anyhow!("{e}"))?;
+        let program = match compilar_programa(gl) {
+            Ok(p) => p,
+            Err(e) => {
+                gl.delete_texture(tex);
+                return Err(e);
+            }
+        };
+        let vao = match gl.create_vertex_array() {
+            Ok(v) => v,
+            Err(e) => {
+                gl.delete_program(program);
+                gl.delete_texture(tex);
+                return Err(anyhow!("vao: {e}"));
+            }
+        };
+        let vbo = match gl.create_buffer() {
+            Ok(v) => v,
+            Err(e) => {
+                gl.delete_vertex_array(vao);
+                gl.delete_program(program);
+                gl.delete_texture(tex);
+                return Err(anyhow!("vbo: {e}"));
+            }
+        };
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         // 4 vértices: x,y,u,v
@@ -586,7 +622,16 @@ fn crear_gl(
 
         // Objetos Java: SurfaceTexture -> Surface -> MediaPlayer
         let (surface_texture, surface, player, w, h, dur) =
-            crear_media_player(tex.0.get() as i32, archivo, playing, muted)?;
+            match crear_media_player(tex.0.get() as i32, archivo, playing, muted) {
+                Ok(v) => v,
+                Err(e) => {
+                    gl.delete_vertex_array(vao);
+                    gl.delete_buffer(vbo);
+                    gl.delete_program(program);
+                    gl.delete_texture(tex);
+                    return Err(e);
+                }
+            };
 
         *comp.tam.lock().unwrap() = Tam { w, h };
         if dur > 0.0 {
@@ -601,7 +646,6 @@ fn crear_gl(
             surface_texture,
             surface,
             player,
-            listo: true,
         })
     }
 }
@@ -671,7 +715,7 @@ void main() {
 }
 
 fn crear_media_player(
-    _tex_hint: i32,
+    tex_name: i32,
     archivo: &PathBuf,
     playing: bool,
     muted: bool,
@@ -683,101 +727,154 @@ fn crear_media_player(
     u32,
     f32,
 )> {
+    if tex_name <= 0 {
+        bail!("textura OES sin id ({tex_name})");
+    }
+    // Un MP4 con marca rara o con `ctts` de flags no nulos (p. ej. los iso5
+    // del muxer de Twitter) hace que el extractor de Android lo rechace; se
+    // arregla en sitio antes de abrirlo.
+    let _ = super::mp4fix::normalizar(archivo);
+
     jni_con(|env| {
-        // Id real de la textura OES recién enlazada.
-        // (id de textura se resuelve abajo con glGetIntegerv)
+        let mut st: Option<jni::objects::GlobalRef> = None;
+        let mut surface: Option<jni::objects::GlobalRef> = None;
+        let mut player: Option<jni::objects::GlobalRef> = None;
+        let intento = (|| -> Result<(
+            jni::objects::GlobalRef,
+            jni::objects::GlobalRef,
+            jni::objects::GlobalRef,
+            u32,
+            u32,
+            f32,
+        )> {
+            let r = env.find_class("android/graphics/SurfaceTexture");
+            let st_class = jni_paso(env, r, "SurfaceTexture")?;
+            let r = env.new_object(st_class, "(I)V", &[jni::objects::JValue::Int(tex_name)]);
+            let st_obj = jni_paso(env, r, "crear SurfaceTexture")?;
+            st = Some(global(env, st_obj)?);
 
-        // Necesitamos el id de textura real. Lo sacamos con glGetIntegerv via ndk.
-        let tex_name: i32 = unsafe {
-            let mut v: i32 = 0;
-            // glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, &mut v)
-            type FnGet = unsafe extern "system" fn(u32, *mut i32);
-            // dlsym desde libGLESv2.so
-            let sym = libc::dlsym(libc::RTLD_DEFAULT, b"glGetIntegerv\0".as_ptr() as *const _);
-            if sym.is_null() {
-                bail!("no pude resolver glGetIntegerv");
+            let r = env.find_class("android/view/Surface");
+            let surface_class = jni_paso(env, r, "Surface")?;
+            let r = env.new_object(
+                surface_class,
+                "(Landroid/graphics/SurfaceTexture;)V",
+                &[jni::objects::JValue::Object(st.as_ref().unwrap().as_obj())],
+            );
+            let surface_obj = jni_paso(env, r, "crear Surface")?;
+            surface = Some(global(env, surface_obj)?);
+
+            let r = env.find_class("android/media/MediaPlayer");
+            let mp_class = jni_paso(env, r, "MediaPlayer")?;
+            let r = env.new_object(mp_class, "()V", &[]);
+            let mp_obj = jni_paso(env, r, "crear MediaPlayer")?;
+            player = Some(global(env, mp_obj)?);
+
+            let r = env.new_string(archivo.to_string_lossy().as_ref());
+            let ruta = jni_paso(env, r, "ruta del vídeo")?;
+            let r = env.call_method(
+                player.as_ref().unwrap().as_obj(),
+                "setDataSource",
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(&ruta)],
+            );
+            if jni_paso(env, r, "setDataSource").is_err() {
+                bail!("no pude abrir el archivo");
             }
-            let f: FnGet = std::mem::transmute(sym);
-            f(0x8D67, &mut v as *mut i32);
-            v
-        };
-        if tex_name == 0 {
-            bail!("textura OES sin id");
+
+            let r = env.call_method(
+                player.as_ref().unwrap().as_obj(),
+                "setSurface",
+                "(Landroid/view/Surface;)V",
+                &[jni::objects::JValue::Object(surface.as_ref().unwrap().as_obj())],
+            );
+            if jni_paso(env, r, "setSurface").is_err() {
+                bail!("fallo del reproductor");
+            }
+
+            let r = env.call_method(player.as_ref().unwrap().as_obj(), "prepare", "()V", &[]);
+            if jni_paso(env, r, "prepare").is_err() {
+                bail!("el teléfono no acepta este formato");
+            }
+
+            let r = env.call_method(
+                player.as_ref().unwrap().as_obj(),
+                "getVideoWidth",
+                "()I",
+                &[],
+            );
+            let w = jni_paso(env, r, "getVideoWidth")?
+                .i()
+                .unwrap_or(0)
+                .max(0) as u32;
+            let r = env.call_method(
+                player.as_ref().unwrap().as_obj(),
+                "getVideoHeight",
+                "()I",
+                &[],
+            );
+            let h = jni_paso(env, r, "getVideoHeight")?
+                .i()
+                .unwrap_or(0)
+                .max(0) as u32;
+            let r = env.call_method(
+                player.as_ref().unwrap().as_obj(),
+                "getDuration",
+                "()I",
+                &[],
+            );
+            let dur_ms = jni_paso(env, r, "getDuration")?
+                .i()
+                .unwrap_or(0)
+                .max(0) as u32;
+            let dur = dur_ms as f32 / 1000.0;
+
+            let vol = if muted { 0.0f32 } else { 1.0f32 };
+            let r = env.call_method(
+                player.as_ref().unwrap().as_obj(),
+                "setVolume",
+                "(FF)V",
+                &[
+                    jni::objects::JValue::Float(vol),
+                    jni::objects::JValue::Float(vol),
+                ],
+            );
+            jni_ignorar(env, r, "setVolume");
+
+            if playing {
+                let r = env.call_method(player.as_ref().unwrap().as_obj(), "start", "()V", &[]);
+                if jni_paso(env, r, "start").is_err() {
+                    bail!("el reproductor no pudo arrancar el vídeo");
+                }
+            }
+
+            Ok((
+                st.take().unwrap(),
+                surface.take().unwrap(),
+                player.take().unwrap(),
+                w,
+                h,
+                dur,
+            ))
+        })();
+
+        if intento.is_err() {
+            // Suelta lo que se alcanzó a crear; nunca deja excepción pendiente.
+            limpiar_excepcion(env);
+            if let Some(p) = player.as_ref() {
+                let r = env.call_method(p.as_obj(), "release", "()V", &[]);
+                jni_ignorar(env, r, "release");
+            }
+            if let Some(s) = surface.as_ref() {
+                let r = env.call_method(s.as_obj(), "release", "()V", &[]);
+                jni_ignorar(env, r, "surface.release");
+            }
+            if let Some(t) = st.as_ref() {
+                let r = env.call_method(t.as_obj(), "release", "()V", &[]);
+                jni_ignorar(env, r, "surfacetexture.release");
+            }
+            limpiar_excepcion(env);
         }
-
-        let st_class = env.find_class("android/graphics/SurfaceTexture")?;
-        let st = env.new_object(st_class, "(I)V", &[jni::objects::JValue::Int(tex_name)])?;
-        let surface_texture = global(env, st)?;
-
-        let surface_class = env.find_class("android/view/Surface")?;
-        let surface_obj = env.new_object(
-            surface_class,
-            "(Landroid/graphics/SurfaceTexture;)V",
-            &[jni::objects::JValue::Object(surface_texture.as_obj())],
-        )?;
-        let surface = global(env, surface_obj)?;
-
-        let mp_class = env.find_class("android/media/MediaPlayer")?;
-        let mp = env.new_object(mp_class, "()V", &[])?;
-        let player = global(env, mp)?;
-
-        let ruta = env.new_string(archivo.to_string_lossy().as_ref())?;
-        env.call_method(
-            player.as_obj(),
-            "setDataSource",
-            "(Ljava/lang/String;)V",
-            &[jni::objects::JValue::Object(&ruta)],
-        )?;
-        if env.exception_check()? {
-            env.exception_clear()?;
-            bail!("MediaPlayer no pudo abrir el archivo");
-        }
-
-        env.call_method(
-            player.as_obj(),
-            "setSurface",
-            "(Landroid/view/Surface;)V",
-            &[jni::objects::JValue::Object(surface.as_obj())],
-        )?;
-        env.call_method(player.as_obj(), "prepare", "()V", &[])?;
-        if env.exception_check()? {
-            env.exception_clear()?;
-            bail!("MediaPlayer no pudo preparar este vídeo");
-        }
-
-        let w = env
-            .call_method(player.as_obj(), "getVideoWidth", "()I", &[])?
-            .i()
-            .unwrap_or(0)
-            .max(0) as u32;
-        let h = env
-            .call_method(player.as_obj(), "getVideoHeight", "()I", &[])?
-            .i()
-            .unwrap_or(0)
-            .max(0) as u32;
-        let dur_ms = env
-            .call_method(player.as_obj(), "getDuration", "()I", &[])?
-            .i()
-            .unwrap_or(0)
-            .max(0) as u32;
-        let dur = dur_ms as f32 / 1000.0;
-
-        let vol = if muted { 0.0f32 } else { 1.0f32 };
-        let _ = env.call_method(
-            player.as_obj(),
-            "setVolume",
-            "(FF)V",
-            &[
-                jni::objects::JValue::Float(vol),
-                jni::objects::JValue::Float(vol),
-            ],
-        );
-
-        if playing {
-            env.call_method(player.as_obj(), "start", "()V", &[])?;
-        }
-
-        Ok((surface_texture, surface, player, w, h, dur))
+        intento
     })
 }
 
@@ -795,47 +892,59 @@ fn dibujar(
 
     let mut mtx = [0f32; 16];
     let res = jni_con(|env| {
-        let _ = env.call_method(g.surface_texture.as_obj(), "updateTexImage", "()V", &[]);
-        limpiar_excepcion(env);
-        let arr = env.new_float_array(16)?;
+        let r = env.call_method(g.surface_texture.as_obj(), "updateTexImage", "()V", &[]);
+        jni_ignorar(env, r, "updateTexImage");
+
+        let r = env.new_float_array(16);
+        let arr = jni_paso(env, r, "matriz de textura")?;
         let arr_obj = jni::objects::JObject::from(arr);
-        let _ = env.call_method(
+        let r = env.call_method(
             g.surface_texture.as_obj(),
             "getTransformMatrix",
             "([F)V",
             &[jni::objects::JValue::Object(&arr_obj)],
-        )?;
-        limpiar_excepcion(env);
+        );
+        jni_paso(env, r, "getTransformMatrix")?;
         // SAFETY: arr_obj es el mismo array; recuperamos la referencia Java.
         let arr = unsafe { jni::objects::JFloatArray::from_raw(arr_obj.into_raw()) };
-        let _ = env.get_float_array_region(&arr, 0, &mut mtx);
-        limpiar_excepcion(env);
-        let dur_ms = env
-            .call_method(g.player.as_obj(), "getDuration", "()I", &[])
-            .and_then(|v| v.i())
+        let r = env.get_float_array_region(&arr, 0, &mut mtx);
+        jni_paso(env, r, "leer matriz de textura")?;
+
+        let r = env.call_method(g.player.as_obj(), "getDuration", "()I", &[]);
+        let dur_ms = jni_paso(env, r, "getDuration")
+            .ok()
+            .and_then(|v| v.i().ok())
             .unwrap_or(0);
-        limpiar_excepcion(env);
-        let w = env
-            .call_method(g.player.as_obj(), "getVideoWidth", "()I", &[])
-            .and_then(|v| v.i())
+        let r = env.call_method(g.player.as_obj(), "getVideoWidth", "()I", &[]);
+        let w = jni_paso(env, r, "getVideoWidth")
+            .ok()
+            .and_then(|v| v.i().ok())
             .unwrap_or(0);
-        limpiar_excepcion(env);
-        let h = env
-            .call_method(g.player.as_obj(), "getVideoHeight", "()I", &[])
-            .and_then(|v| v.i())
+        let r = env.call_method(g.player.as_obj(), "getVideoHeight", "()I", &[]);
+        let h = jni_paso(env, r, "getVideoHeight")
+            .ok()
+            .and_then(|v| v.i().ok())
             .unwrap_or(0);
-        limpiar_excepcion(env);
         Ok((dur_ms, w, h))
     });
-    if let Ok((dur_ms, vw, vh)) = res {
-        if vw > 0 && vh > 0 {
-            let mut t = comp.tam.lock().unwrap();
-            t.w = vw as u32;
-            t.h = vh as u32;
+    let (dur_ms, vw, vh) = match res {
+        Ok(v) => v,
+        Err(_) => {
+            let mut err = comp.error.lock().unwrap();
+            if err.is_none() {
+                *err = Some("No pude reproducir este vídeo: fallo del reproductor".into());
+            }
+            comp.vivo.store(false, Ordering::Relaxed);
+            return;
         }
-        if dur_ms > 0 {
-            *comp.dur_ms.lock().unwrap() = dur_ms;
-        }
+    };
+    if vw > 0 && vh > 0 {
+        let mut t = comp.tam.lock().unwrap();
+        t.w = vw as u32;
+        t.h = vh as u32;
+    }
+    if dur_ms > 0 {
+        *comp.dur_ms.lock().unwrap() = dur_ms;
     }
 
     unsafe {

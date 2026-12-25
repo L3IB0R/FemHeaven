@@ -191,6 +191,30 @@ fn degradado(painter: &egui::Painter, rect: Rect, arriba: u8, abajo: u8) {
     painter.add(egui::Shape::mesh(m));
 }
 
+/// Pinta un texto centrado en `centro`, partiéndolo en varias líneas si no
+/// cabe en `ancho_max` (los errores del reproductor son largos).
+fn texto_centrado_envuelto(
+    ui: &egui::Ui,
+    centro: Pos2,
+    ancho_max: f32,
+    texto: &str,
+    tam: f32,
+    color: Color32,
+) {
+    let mut job = egui::text::LayoutJob::simple(
+        texto.to_owned(),
+        FontId::proportional(tam),
+        color,
+        ancho_max.max(40.0),
+    );
+    job.halign = Align::Center;
+    let galley = ui.painter().layout_job(job);
+    // Con `halign = Center`, cada línea se centra alrededor de x = 0; solo
+    // hay que subir media altura para centrar el bloque en `centro`.
+    let pos = Pos2::new(centro.x, centro.y - galley.size().y * 0.5);
+    ui.painter().galley(pos, galley, color);
+}
+
 /// Toca o arrastra sobre la zona de progreso: devuelve la página elegida.
 fn zona_progreso(ui: &egui::Ui, zona: Rect, total: usize) -> Option<usize> {
     if total == 0 || zona.width() <= 0.0 {
@@ -1742,6 +1766,21 @@ impl FemApp {
                     // Escritorio usa el visor de escritorio; aquí mostramos carátula.
                     mostrar_caratula = true;
                 }
+                // Si la reproducción falla después de descargar, se dice.
+                if !estado.is_empty() {
+                    let w = (area.width() - 40.0).max(160.0);
+                    let r = Rect::from_center_size(area.center(), Vec2::new(w, 84.0));
+                    ui.painter()
+                        .rect_filled(r, 14.0, Color32::from_black_alpha(215));
+                    texto_centrado_envuelto(
+                        ui,
+                        r.center(),
+                        w - 28.0,
+                        &estado,
+                        15.0,
+                        Color32::from_rgb(255, 160, 160),
+                    );
+                }
             } else {
                 mostrar_caratula = true;
                 let sp = Rect::from_center_size(
@@ -1749,17 +1788,18 @@ impl FemApp {
                     Vec2::splat(30.0),
                 );
                 ui.put(sp, egui::Spinner::new().size(30.0));
-                let txt = if estado.is_empty() {
-                    "preparando el vídeo…".into()
+                let (txt, color) = if estado.is_empty() {
+                    ("preparando el vídeo…".to_string(), Color32::GRAY)
                 } else {
-                    estado
+                    (estado, Color32::from_rgb(255, 160, 160))
                 };
-                ui.painter().text(
-                    area.center() + Vec2::new(0.0, 22.0),
-                    Align2::CENTER_CENTER,
-                    txt,
-                    FontId::proportional(16.0),
-                    Color32::GRAY,
+                texto_centrado_envuelto(
+                    ui,
+                    area.center() + Vec2::new(0.0, 44.0),
+                    (area.width() - 80.0).min(340.0),
+                    &txt,
+                    15.5,
+                    color,
                 );
                 if let Some((hechas, total)) = bajando {
                     let w = (area.width() - 80.0).min(320.0);
@@ -1786,8 +1826,6 @@ impl FemApp {
 
             // Controles del vídeo (encima de las barras).
             if self.movil.barras && listo {
-                let mut toggle = false;
-                let mut mute_click = false;
                 let mut seek_to: Option<f32> = None;
                 let (dur, pos, playing, muted) = match &self.video {
                     Some(v) => (v.dur, v.pos, v.playing, v.muted),
@@ -1812,7 +1850,7 @@ impl FemApp {
                         .stroke(Stroke::new(1.0, accent))
                         .corner_radius(10.0),
                 );
-                toggle = b.clicked();
+                let toggle = b.clicked();
                 let r = Rect::from_min_size(
                     Pos2::new(ctl.left() + 102.0, ctl.top() + 8.0),
                     Vec2::new(44.0, 36.0),
@@ -1825,7 +1863,7 @@ impl FemApp {
                         .stroke(Stroke::new(1.0, accent))
                         .corner_radius(10.0),
                 );
-                mute_click = b.clicked();
+                let mute_click = b.clicked();
                 let bar = Rect::from_min_max(
                     Pos2::new(ctl.left() + 156.0, ctl.center().y - 6.0),
                     Pos2::new(ctl.right() - 110.0, ctl.center().y + 6.0),

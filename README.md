@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.9.6)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.9.7)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -118,10 +118,16 @@ por esa misma página (también en Linux desde v0.9.4).
 ## Vídeos
 
 Los `webm`/`mp4` que se cuelan en los resultados se reproducen **dentro de
-la propia aplicación**: ffmpeg decodifica el archivo a ritmo real y cada
-fotograma se sube a una textura de egui, mientras el sonido lo pone un
+la propia aplicación**. En Linux, ffmpeg decodifica el archivo a ritmo real y
+cada fotograma se sube a una textura de egui, mientras el sonido lo pone un
 reproductor **sin ventana** (mpv `--no-video`, o ffplay `-nodisp` si no hay
-mpv). Sin ventanas que se cuelen encima.
+mpv). En **Android** se usa el `MediaPlayer` del sistema sobre una
+`SurfaceTexture` (textura OES) pintada en el visor: el vídeo se ve y suena
+dentro de la app, sin abrir nada externo. Los MP4 con cabecera `iso5`/`ctts`
+raros (muxer de Twitter) se normalizan al descargar para que el teléfono los
+acepte; si un formato no se puede reproducir, el visor lo dice con un aviso
+claro en vez de quedarse en negro o cerrarse. El botón 💾 guarda el vídeo en
+la Galería del teléfono (`Movies/FemHeaven`) solo cuando se pulsa.
 
 En el visor de un vídeo:
 
@@ -152,9 +158,9 @@ sigue intacta):
   toques en su barra de progreso para saltar y está también en Linux
   (v0.9.4).
 - **Guardar** deja la imagen en la **Galería del teléfono**
-  (`Pictures/FemHeaven`); los vídeos van a `Movies/FemHeaven` y se abren
-  con el **reproductor del sistema** (se descargan primero, porque varios
-  CDN rechazan la petición del reproductor externo).
+  (`Pictures/FemHeaven`); los vídeos se reproducen dentro de la app y 💾 los
+  guarda en `Movies/FemHeaven` (solo al pulsarlo). «Abrir fuera» sigue
+  disponible como recurso manual en el visor.
 - Paquete `com.akaomi.femheaven`, `minSdk 29`, solo permiso `INTERNET`,
   pantalla completa y arm64.
 
@@ -345,6 +351,14 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       miniatura borrosa. El salto de la tira se mantiene fijo mientras
       llegan las imágenes y abrir una tarjeta usa su **id**, no su
       posición (si el listado se refresca, abre el contenido correcto)
+- [x] M43 — v0.9.6 / v0.9.7: **vídeos de boorus dentro de la app en
+      Android**: se descargan a la caché privada y se reproducen con
+      `MediaPlayer` + `SurfaceTexture` en el visor (pausa, seek, mute y 💾
+      para guardar en `Movies/FemHeaven`). Se arregló la textura OES y la
+      excepción JNI pendiente que cerraba la app al fallar un vídeo. Los MP4
+      del muxer de Twitter (`iso5`/`ctts`) se normalizan in situ en Rust al
+      descargar y antes de abrirlos; si un formato falla, el visor muestra
+      un aviso claro sin crash. WebM VP8/VP9 (4:2:0) van dentro
 - [x] M42 — v0.9.5: **paginación de E-Hentai arreglada** en Android y
       Linux. El botón **«más resultados ›»** (y las flechas de página en
       escritorio) oculta la tanda actual y muestra la siguiente: ahora se

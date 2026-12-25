@@ -1,6 +1,6 @@
 [package]
 name = "femheaven"
-version = "0.9.6"
+version = "0.9.7"
 edition = "2024"
 description = "Galería de imágenes NSFW para Linux y Android: boorus, E-Hentai, vídeos y feed personal"
 license = "MIT"

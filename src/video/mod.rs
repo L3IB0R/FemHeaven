@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod mp4fix;
 #[cfg(target_os = "android")]
 pub use android::*;
 
