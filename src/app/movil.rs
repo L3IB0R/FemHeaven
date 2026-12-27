@@ -635,7 +635,7 @@ impl FemApp {
                             .hint_text(if es_enlace {
                                 "enlace de E-Hentai: pulsa ↗"
                             } else {
-                                "buscar tags…"
+                                "buscar tags… · vacío = recientes"
                             })
                             .font(FontId::proportional(17.0)),
                     );
@@ -654,8 +654,9 @@ impl FemApp {
                     if (go.clicked() || enter) && es_enlace {
                         // Un enlace pegado abre esa galería directamente.
                         self.abrir_enlace();
-                    } else if (go.clicked() || enter) && !self.tags.trim().is_empty() {
-                        // Buscar siempre busca el texto escrito: se pasa a la
+                    } else if go.clicked() || enter {
+                        // Buscar siempre busca el texto escrito (si está
+                        // vacío, explora lo más reciente): se pasa a la
                         // sección Buscar para que se vean los resultados.
                         self.movil.sec = Sec::Buscar;
                         if self.tab != Tab::Galeria {
@@ -977,7 +978,7 @@ impl FemApp {
                 if self.busy {
                     "buscando…"
                 } else {
-                    "escribe un tag arriba y pulsa 🔍"
+                    "sin resultados — prueba otros tags"
                 }
             }
             Modo::Favoritas => {

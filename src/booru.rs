@@ -103,37 +103,43 @@ impl Source {
         if matches!(self, Source::Todas | Source::EHentai) {
             return String::new();
         }
-        let t = tags.split_whitespace().collect::<Vec<_>>().join("+");
+        let mut partes: Vec<&str> = tags.split_whitespace().collect();
         // Filtro de contenido en el propio servidor cuando la fuente lo soporta.
-        let r = match (self, rating) {
-            (Source::Danbooru, Rating::Seguro) => "+rating:general",
-            (Source::Yande, Rating::Seguro) => "+rating:safe",
-            (Source::Xbooru, Rating::Seguro) => "+rating:general",
+        match (self, rating) {
+            (Source::Danbooru, Rating::Seguro) => partes.push("rating:general"),
+            (Source::Yande, Rating::Seguro) => partes.push("rating:safe"),
+            (Source::Xbooru, Rating::Seguro) => partes.push("rating:general"),
             // e621 no filtra con `rating:general`: se depura en cliente (ver `fetch`).
-            _ => "",
-        };
-        let s = match (self, sort) {
-            (Source::Danbooru | Source::Yande | Source::E621, Sort::Puntaje) => "+order:score",
-            (Source::Safebooru | Source::Xbooru, Sort::Puntaje) => "+sort:score",
-            _ => "",
-        };
+            _ => {}
+        }
+        // Orden por puntaje cuando la fuente lo soporta.
+        match (self, sort) {
+            (Source::Danbooru | Source::Yande | Source::E621, Sort::Puntaje) => {
+                partes.push("order:score")
+            }
+            (Source::Safebooru | Source::Xbooru, Sort::Puntaje) => partes.push("sort:score"),
+            _ => {}
+        }
+        // Sin tags la búsqueda queda vacía = lo más reciente (importante:
+        // no dejar un «+» colgando delante de los filtros).
+        let t = partes.join("+");
         match self {
             Source::Safebooru => format!(
-                "https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&tags={t}{r}{s}&limit=40&pid={page}"
+                "https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&tags={t}&limit=40&pid={page}"
             ),
             Source::Xbooru => format!(
-                "https://xbooru.com/index.php?page=dapi&s=post&q=index&json=1&tags={t}{r}{s}&limit=40&pid={page}"
+                "https://xbooru.com/index.php?page=dapi&s=post&q=index&json=1&tags={t}&limit=40&pid={page}"
             ),
             Source::Danbooru => format!(
-                "https://danbooru.donmai.us/posts.json?tags={t}{r}{s}&limit=40&page={}",
+                "https://danbooru.donmai.us/posts.json?tags={t}&limit=40&page={}",
                 page + 1
             ),
             Source::Yande => format!(
-                "https://yande.re/post.json?tags={t}{r}{s}&limit=40&page={}",
+                "https://yande.re/post.json?tags={t}&limit=40&page={}",
                 page + 1
             ),
             Source::E621 => format!(
-                "https://e621.net/posts.json?tags={t}{s}&limit=40&page={}",
+                "https://e621.net/posts.json?tags={t}&limit=40&page={}",
                 page + 1
             ),
             // Inalcanzable: el principio de `endpoint` ya lo devuelve vacío.

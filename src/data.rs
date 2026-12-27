@@ -148,6 +148,20 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("no pude escribir {}", path.display()))
 }
 
+/// El buscador ya no arranca con un tag impuesto. Solo una vez por perfil:
+/// si viene de una versión anterior con el viejo «femboy» por defecto, se
+/// limpia (una elección futura de la usuaria se respeta).
+fn limpiar_tag_inicial_heredado(perfil: &mut Perfil) -> bool {
+    if perfil.tag_inicial_migrado {
+        return false;
+    }
+    if perfil.tag_inicial.trim().eq_ignore_ascii_case("femboy") {
+        perfil.tag_inicial.clear();
+    }
+    perfil.tag_inicial_migrado = true;
+    true
+}
+
 /// Contadores de uso (estadísticas del perfil).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -171,6 +185,9 @@ pub struct Perfil {
     pub contenido: Rating,
     pub orden: Sort,
     pub tag_inicial: String,
+    /// Ya se limpió el antiguo «femboy» que se imponía como tag de
+    /// arranque en versiones anteriores (migración única).
+    pub tag_inicial_migrado: bool,
     /// Categorías/tags que alimentan el feed personalizado.
     pub gustos: Vec<String>,
     /// Artistas favoritos que entran siempre en el feed (ej. tokifuji).
@@ -207,7 +224,8 @@ impl Default for Perfil {
             fuente: Source::Danbooru,
             contenido: Rating::Todo,
             orden: Sort::Reciente,
-            tag_inicial: "femboy".to_string(),
+            tag_inicial: String::new(),
+            tag_inicial_migrado: false,
             gustos: vec!["femboy".to_string()],
             artistas: Vec::new(),
             bienvenida_hecha: false,
@@ -317,6 +335,7 @@ impl Store {
         let lec_path = dir.join("lecturas.json");
 
         let mut perfil: Perfil = read_json(&perfil_path).unwrap_or_default();
+        let perfil_migrado = limpiar_tag_inicial_heredado(&mut perfil);
         let mut favoritas: Vec<Favorita> = read_json(&fav_path).unwrap_or_default();
         // Entradas cuya descarga no llegó a completarse: fuera.
         favoritas.retain(|f| !f.archivo.is_empty());
@@ -331,8 +350,8 @@ impl Store {
                 .unwrap_or(0);
         }
 
-        // Primera ejecución: dejamos los tres archivos ya escritos.
-        if !perfil_path.exists() {
+        // Primera ejecución (o migración del tag de arranque): guardamos.
+        if !perfil_path.exists() || perfil_migrado {
             let _ = write_json(&perfil_path, &perfil);
         }
         if !fav_path.exists() {
@@ -625,5 +644,22 @@ mod tests {
         assert!(!otra.filtros_ocultos);
         // El idioma de E-Hentai también: vacío por defecto (cualquiera).
         assert!(otra.idioma.is_empty());
+    }
+
+    #[test]
+    fn tag_inicial_hereda_vacio_y_migra_una_sola_vez() {
+        // Un perfil nuevo ya no trae «femboy» en el buscador.
+        let nuevo = Perfil::default();
+        assert!(nuevo.tag_inicial.is_empty());
+
+        // Un perfil antiguo con «femboy» se limpia al cargarlo.
+        let mut viejo: Perfil =
+            serde_json::from_str(r#"{"tag_inicial":"femboy"}"#).expect("perfil viejo carga");
+        assert!(limpiar_tag_inicial_heredado(&mut viejo));
+        assert!(viejo.tag_inicial.is_empty());
+        // No vuelve a migrar: si luego se elige «femboy» a mano, se respeta.
+        viejo.tag_inicial = "femboy".into();
+        assert!(!limpiar_tag_inicial_heredado(&mut viejo));
+        assert_eq!(viejo.tag_inicial, "femboy");
     }
 }

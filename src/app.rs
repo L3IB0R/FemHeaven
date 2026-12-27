@@ -855,10 +855,8 @@ impl FemApp {
 
     fn start_search(&mut self, page: usize) {
         let mut tags = self.tags.trim().to_string();
-        if tags.is_empty() {
-            self.status = "escribe al menos un tag".into();
-            return;
-        }
+        // Sin tags no es un error: se explora lo más reciente de la fuente.
+        let explorar = tags.is_empty();
         // E-Hentai: el idioma elegido en el combo entra como tag extra.
         if self.store.perfil.fuente == Source::EHentai && !self.store.perfil.idioma.is_empty() {
             tags.push_str(&format!(" language:{}", self.store.perfil.idioma));
@@ -881,12 +879,21 @@ impl FemApp {
         self.focus = 0;
         self.focus_scroll = true;
         self.close_viewer();
-        self.status = format!(
-            "buscando «{tags}» en {} · {} · {} …",
-            self.store.perfil.fuente.label(),
-            self.store.perfil.contenido.label(),
-            self.store.perfil.orden.label(),
-        );
+        self.status = if explorar {
+            format!(
+                "explorando lo más reciente en {} · {} · {} …",
+                self.store.perfil.fuente.label(),
+                self.store.perfil.contenido.label(),
+                self.store.perfil.orden.label(),
+            )
+        } else {
+            format!(
+                "buscando «{tags}» en {} · {} · {} …",
+                self.store.perfil.fuente.label(),
+                self.store.perfil.contenido.label(),
+                self.store.perfil.orden.label(),
+            )
+        };
         let job = SearchJob::Fetch {
             gen_id: self.gen_id,
             source: self.store.perfil.fuente,
@@ -3239,7 +3246,7 @@ impl FemApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.tags)
                             .frame(egui::Frame::new())
-                            .hint_text("femboy · anime · …")
+                            .hint_text("buscar tags… · vacío = recientes")
                             .desired_width(360.0),
                     )
                 })
@@ -3646,7 +3653,7 @@ impl FemApp {
             } else if self.busy {
                 "buscando…"
             } else {
-                "sin nada que mostrar — escribe un tag arriba"
+                "sin nada que mostrar — prueba otros tags"
             };
             let rect = ui.available_rect_before_wrap();
             ui.painter().text(
@@ -4964,7 +4971,7 @@ impl FemApp {
                     ui.label("tag de arranque:");
                     let te = ui.add(
                         egui::TextEdit::singleline(&mut self.store.perfil.tag_inicial)
-                            .hint_text("femboy")
+                            .hint_text("vacío = recientes")
                             .desired_width(240.0),
                     );
                     if te.changed() {

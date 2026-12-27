@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.9.7)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.9.8)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -93,7 +93,9 @@ desde v0.9.4.
 Búsqueda por tags con **autocompletado** (Danbooru), **chips** para quitar
 tags de un clic, **Enter busca lo escrito**, filtro de contenido
 «solo seguro / todo» (**todo por defecto**) y orden «reciente / mejor
-valorado». Caché de imágenes en `~/.cache/femheaven`.
+valorado». El buscador arranca **vacío**: pulsar Buscar sin tags (o borrar
+los últimos) explora lo más reciente de la fuente. Caché de imágenes en
+`~/.cache/femheaven`.
 
 ### Páginas
 
@@ -204,7 +206,8 @@ Los datos viven en el almacenamiento interno de la app
 
 ```bash
 ./install.sh             # ~/.local/bin + menú + iconos (sin sudo)
-femheaven "femboy"       # ya en tu PATH
+femheaven                # ya en tu PATH: arranca explorando recientes
+femheaven "anime"        # o arranca con un tag concreto
 ```
 
 | Modo | Qué hace |
@@ -351,6 +354,11 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       miniatura borrosa. El salto de la tira se mantiene fijo mientras
       llegan las imágenes y abrir una tarjeta usa su **id**, no su
       posición (si el listado se refresca, abre el contenido correcto)
+- [x] M44 — v0.9.8: **el buscador arranca vacío**. Se quitó «femboy» como
+      tag impuesto por defecto al abrir la app (también se limpia una vez
+      en perfiles antiguos que lo tuvieran guardado); pulsar Buscar sin
+      tags explora lo más reciente de la fuente. La web oficial estrena el
+      logo de FemHeaven en lugar del avatar de gato
 - [x] M43 — v0.9.6 / v0.9.7: **vídeos de boorus dentro de la app en
       Android**: se descargan a la caché privada y se reproducen con
       `MediaPlayer` + `SurfaceTexture` en el visor (pausa, seek, mute y 💾

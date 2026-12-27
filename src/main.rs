@@ -2,7 +2,7 @@
 //! personalizado, favoritas con colecciones y exportación.
 //!
 //! Uso:
-//!   femheaven                → arranca con tu tag de perfil (o «femboy»)
+//!   femheaven                → arranca con tu tag de perfil (vacío = recientes)
 //!   femheaven "mi tag"       → arranca con ese tag
 //!   femheaven --selftest     → prueba la red, el decodificador y el guardado
 //!   femheaven --help         → muestra este mismo resumen y no arranca
@@ -24,7 +24,7 @@ fn main() -> Result<()> {
         for linea in [
             "FemHeaven — galería de imágenes (boorus) con visor integrado",
             "",
-            "  femheaven                arranca con tu tag de perfil (o «femboy»)",
+            "  femheaven                arranca con tu tag de perfil (vacío = recientes)",
             "  femheaven \"mi tag\"       arranca con ese tag",
             "  femheaven --selftest     prueba las fuentes en vivo y los datos",
             "  femheaven --help         este resumen (también -h)",
