@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.9.8)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.9.9)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -100,6 +100,14 @@ los últimos) explora lo más reciente de la fuente. Caché de imágenes en
 ### Páginas
 
 - `<` `>` de arriba · **salto directo** con «ir a nº» · `PageUp` / `PageDown`.
+- **Salto directo de página** en todas las fuentes: en Android, la fila fija
+  de Buscar con `pág N`, campo `ir a…` y botón `ir` (también Enter); en
+  escritorio, `ir a: nº` y botón `ir`. En E-Hentai (25 galerías por página)
+  el salto recorre en segundo plano la cadena `next=` con progreso
+  (`saltando a página 10… (4/10)`), pausa de cortesía y caché de todos los
+  cursores intermedios (tope de 100 páginas). En el resto de fuentes
+  (40 resultados por página) el salto es directo. Si pides más páginas de
+  las que existen, te deja en la última y lo avisa.
 
 ### Búsqueda avanzada (⚙)
 
@@ -354,6 +362,13 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       miniatura borrosa. El salto de la tira se mantiene fijo mientras
       llegan las imágenes y abrir una tarjeta usa su **id**, no su
       posición (si el listado se refresca, abre el contenido correcto)
+- [x] M45 — v0.9.9: **salto directo de página** en todas las fuentes. En
+      Android, fila fija en Buscar con `pág N`, campo `ir a…` y botón `ir`
+      (también Enter); en escritorio se arregla `ir a: nº` con botón `ir`.
+      En E-Hentai el salto recorre la cadena `next=` con pausa de cortesía,
+      muestra el progreso (`saltando a página 10… (4/10)`), guarda todos
+      los cursores intermedios en caché y, si te pasas, se queda en la
+      última página con aviso. Tope de 100 páginas en E-Hentai
 - [x] M44 — v0.9.8: **el buscador arranca vacío**. Se quitó «femboy» como
       tag impuesto por defecto al abrir la app (también se limpia una vez
       en perfiles antiguos que lo tuvieran guardado); pulsar Buscar sin

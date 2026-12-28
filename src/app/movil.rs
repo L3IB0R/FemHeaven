@@ -1059,6 +1059,41 @@ impl FemApp {
             if chip(ui, "filtros", self.movil.filtros, accent).clicked() {
                 self.movil.filtros = !self.movil.filtros;
             }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!("pág {}", self.page + 1))
+                    .size(14.0)
+                    .strong()
+                    .color(accent),
+            );
+            let edit = ui.add_sized(
+                Vec2::new(58.0, 36.0),
+                egui::TextEdit::singleline(&mut self.page_jump)
+                    .hint_text("ir a…")
+                    .font(FontId::proportional(14.0))
+                    .char_limit(4),
+            );
+            if edit.changed() {
+                let digitos: String = self
+                    .page_jump
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .take(4)
+                    .collect();
+                if digitos != self.page_jump {
+                    self.page_jump = digitos;
+                }
+            }
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let ir = ui
+                .add_sized(Vec2::new(44.0, 40.0), super::btn("ir"))
+                .clicked();
+            if enter || ir {
+                self.ir_a_pagina_escrita();
+            }
+            if self.busy {
+                ui.add(egui::Spinner::new().size(16.0));
+            }
         });
         if self.movil.filtros {
             self.movil_filtros(ui);

@@ -420,6 +420,82 @@ pub fn fetch_ehentai_pagina(
     })
 }
 
+/// Resultado de un salto de página en E-Hentai: la página realmente
+/// cargada (puede ser anterior a la pedida si se acabaron los resultados)
+/// y la caché de cursores actualizada.
+pub struct SaltoEh {
+    pub indice: usize,
+    pub pagina: Pagina,
+    pub cursores: Vec<Option<u64>>,
+}
+
+/// Recorre la cadena de cursores `next=` de E-Hentai hasta `target`
+/// (0-based). `cursores[i]` es el cursor para pedir la página `i`; si ya
+/// se conoce el de `target`, se pide directa. `pedir` hace la petición de
+/// una página y `progreso(pagina_actual, target)` devuelve `false` para
+/// cancelar (otra búsqueda tomó el relevo). Devuelve `None` si se canceló.
+fn recorrer_eh(
+    target: usize,
+    mut cursores: Vec<Option<u64>>,
+    mut pedir: impl FnMut(Option<u64>) -> Result<Pagina>,
+    mut progreso: impl FnMut(usize, usize) -> bool,
+) -> Result<Option<SaltoEh>> {
+    if cursores.is_empty() {
+        cursores.push(None);
+    }
+    // El cursor conocido más lejano que no pase de la página pedida.
+    let inicio = (0..=target)
+        .rev()
+        .find(|&i| i == 0 || (i < cursores.len() && cursores[i].is_some()))
+        .unwrap_or(0);
+    let mut actual = inicio;
+    let mut pag = pedir(cursores.get(inicio).copied().flatten())?;
+    if !progreso(actual, target) {
+        return Ok(None);
+    }
+    while actual < target {
+        let Some(c) = pag.siguiente else {
+            break;
+        };
+        if cursores.len() <= actual + 1 {
+            cursores.resize(actual + 2, None);
+        }
+        cursores[actual + 1] = Some(c);
+        actual += 1;
+        pag = pedir(Some(c))?;
+        if !progreso(actual, target) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(SaltoEh {
+        indice: actual,
+        pagina: pag,
+        cursores,
+    }))
+}
+
+/// Salta a la página `target` (0-based) de E-Hentai recorriendo la cadena
+/// `next=` desde la caché de cursores, con una pausa de cortesía entre
+/// peticiones. Devuelve la página alcanzada y la caché actualizada.
+pub fn fetch_ehentai_salto(
+    agent: &ureq::Agent,
+    tags: &str,
+    target: usize,
+    rating: Rating,
+    cursores: Vec<Option<u64>>,
+    progreso: impl FnMut(usize, usize) -> bool,
+) -> Result<Option<SaltoEh>> {
+    let mut primera = true;
+    let mut pedir = |cursor: Option<u64>| -> Result<Pagina> {
+        if !primera {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        primera = false;
+        fetch_ehentai_pagina(agent, tags, cursor, rating)
+    };
+    recorrer_eh(target, cursores, &mut pedir, progreso)
+}
+
 /// Camino de compatibilidad: devuelve la página `page` (0-based). Si no
 /// hay cursor conocido para ella, avanza siguiendo los enlaces `next`.
 pub fn fetch_ehentai(
@@ -1034,5 +1110,98 @@ mod tests {
         assert!(!Source::ALL.contains(&Source::EHentai));
         assert!(Source::EN_COMBO.contains(&Source::EHentai));
         assert_ne!(Source::Todas, Source::EHentai);
+    }
+
+    fn pagina_falsa(siguiente: Option<u64>) -> Pagina {
+        Pagina {
+            posts: Vec::new(),
+            siguiente,
+        }
+    }
+
+    /// Saltar a la página 3 recorre 0 → 1 → 2 y guarda todos los cursores.
+    #[test]
+    fn salto_eh_recorre_y_cachea_cursores() {
+        let mut pedidas = Vec::new();
+        let mut avisos = Vec::new();
+        let res = recorrer_eh(
+            2,
+            vec![None],
+            |c| {
+                pedidas.push(c);
+                Ok(pagina_falsa(match c {
+                    None => Some(101),
+                    Some(101) => Some(202),
+                    Some(202) => Some(303),
+                    _ => None,
+                }))
+            },
+            |actual, total| {
+                avisos.push((actual, total));
+                true
+            },
+        )
+        .unwrap()
+        .expect("no cancelado");
+        assert_eq!(res.indice, 2);
+        assert_eq!(pedidas, vec![None, Some(101), Some(202)]);
+        assert_eq!(res.cursores, vec![None, Some(101), Some(202)]);
+        assert_eq!(res.pagina.siguiente, Some(303));
+        assert_eq!(avisos, vec![(0, 2), (1, 2), (2, 2)]);
+    }
+
+    /// Con cursores ya en caché no se vuelve a empezar por la primera.
+    #[test]
+    fn salto_eh_reutiliza_la_cache() {
+        let mut pedidas = Vec::new();
+        let res = recorrer_eh(
+            3,
+            vec![None, Some(101), Some(202)],
+            |c| {
+                pedidas.push(c);
+                Ok(pagina_falsa(match c {
+                    Some(202) => Some(303),
+                    Some(303) => Some(404),
+                    _ => None,
+                }))
+            },
+            |_, _| true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pedidas, vec![Some(202), Some(303)]);
+        assert_eq!(res.indice, 3);
+        assert_eq!(res.cursores, vec![None, Some(101), Some(202), Some(303)]);
+    }
+
+    /// Si la cadena se acaba antes de la página pedida, se queda en la
+    /// última; y cancelar no pide más páginas.
+    #[test]
+    fn salto_eh_para_en_la_ultima_y_cancela() {
+        let res = recorrer_eh(
+            5,
+            vec![None],
+            |c| Ok(pagina_falsa(if c.is_none() { Some(101) } else { None })),
+            |_, _| true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.indice, 1);
+        assert_eq!(res.pagina.siguiente, None);
+        assert_eq!(res.cursores, vec![None, Some(101)]);
+
+        let mut llamadas = 0;
+        let res = recorrer_eh(
+            4,
+            vec![None],
+            |_| {
+                llamadas += 1;
+                Ok(pagina_falsa(Some(101)))
+            },
+            |_, _| false,
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert_eq!(llamadas, 1, "al cancelar no pide más páginas");
     }
 }

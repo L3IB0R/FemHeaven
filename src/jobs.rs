@@ -25,6 +25,15 @@ pub enum SearchJob {
         rating: Rating,
         sort: Sort,
     },
+    /// E-Hentai: salto directo a una página recorriendo la cadena de
+    /// cursores `next=` (no hay número de página en la URL).
+    EhSalto {
+        gen_id: u64,
+        tags: String,
+        target: usize,
+        cursores: Vec<Option<u64>>,
+        rating: Rating,
+    },
     /// Autocompletado de tags (Danbooru) con número de posts.
     Suggest { seq: u64, text: String },
     /// Feed personalizado: mezcla redonda de varios tags de la misma fuente.
@@ -119,6 +128,16 @@ pub enum Msg {
         /// E-Hentai: cursor `next=` del bloque recibido (None = última
         /// página o fuente que no usa cursor).
         siguiente: Option<u64>,
+        /// Página realmente cargada (el salto E-Hentai puede quedarse en
+        /// la última disponible antes de la pedida).
+        pagina: Option<usize>,
+        /// Caché de cursores descubierta al recorrer la cadena.
+        cursores: Option<Vec<Option<u64>>>,
+    },
+    /// Progreso de un salto largo (E-Hentai recorriendo páginas).
+    Progreso {
+        gen_id: u64,
+        texto: String,
     },
     Thumb {
         gen_id: u64,
@@ -588,6 +607,8 @@ pub fn spawn_search_thread(
                         gen_id,
                         posts,
                         siguiente: None,
+                        pagina: None,
+                        cursores: None,
                     });
                     let (ctx2, tx2, agent2, live2) =
                         (ctx.clone(), tx.clone(), agent.clone(), live_gen.clone());
@@ -616,6 +637,8 @@ pub fn spawn_search_thread(
                             gen_id,
                             posts,
                             siguiente: pag.siguiente,
+                            pagina: None,
+                            cursores: None,
                         });
                         let (ctx2, tx2, agent2, live2) =
                             (ctx.clone(), tx.clone(), agent.clone(), live_gen.clone());
@@ -630,6 +653,63 @@ pub fn spawn_search_thread(
                         });
                     }
                 },
+                SearchJob::EhSalto {
+                    gen_id,
+                    tags,
+                    target,
+                    cursores,
+                    rating,
+                } => {
+                    let progreso = |actual: usize, total: usize| -> bool {
+                        if live_gen.load(Ordering::Relaxed) != gen_id {
+                            return false;
+                        }
+                        let _ = tx.send(Msg::Progreso {
+                            gen_id,
+                            texto: format!(
+                                "saltando a página {}… ({}/{})",
+                                total + 1,
+                                actual + 1,
+                                total + 1
+                            ),
+                        });
+                        ctx.request_repaint();
+                        true
+                    };
+                    match booru::fetch_ehentai_salto(
+                        &agent, &tags, target, rating, cursores, progreso,
+                    ) {
+                        Ok(Some(salto)) => {
+                            let posts = salto.pagina.posts;
+                            let siguiente = salto.pagina.siguiente;
+                            let thumbs: Vec<(Source, u64, String)> = posts
+                                .iter()
+                                .filter(|p| !p.thumb.is_empty())
+                                .map(|p| (p.fuente, p.id, p.thumb.clone()))
+                                .collect();
+                            let _ = tx.send(Msg::Posts {
+                                gen_id,
+                                posts,
+                                siguiente,
+                                pagina: Some(salto.indice),
+                                cursores: Some(salto.cursores),
+                            });
+                            let (ctx2, tx2, agent2, live2) =
+                                (ctx.clone(), tx.clone(), agent.clone(), live_gen.clone());
+                            std::thread::spawn(move || {
+                                thumb_batch(ctx2, agent2, live2, tx2, gen_id, thumbs)
+                            });
+                        }
+                        // Cancelado: otra búsqueda tomó el relevo.
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = tx.send(Msg::Fail {
+                                gen_id,
+                                msg: format!("{e:#}"),
+                            });
+                        }
+                    }
+                }
             }
             ctx.request_repaint();
         }

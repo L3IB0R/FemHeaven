@@ -318,6 +318,10 @@ struct EhBajar {
 /// llenar la memoria del teléfono con una galería entera.
 const EH_ADELANTE: usize = 8;
 
+/// Tope de salto de página en E-Hentai (25 galerías por página): saltar
+/// recorre la cadena de cursores y no queremos recorridos eternos.
+const MAX_SALTO_EH: usize = 100;
+
 /// Peticiones de página en vuelo a la vez, contando la visible. Con 3
 /// siempre hay una o dos por delante mientras se lee, sin saturar
 /// E-Hentai (cada petición conserva su pausa de cortesía).
@@ -363,6 +367,8 @@ pub struct FemApp {
     /// Cursores `next=` de E-Hentai por página de búsqueda: el índice es la
     /// página que se pide con ese cursor (0 = primera, sin cursor).
     eh_cursors: Vec<Option<u64>>,
+    /// Clave (tags + filtros) de la búsqueda dueña de `eh_cursors`.
+    eh_clave_busqueda: String,
     /// La búsqueda actual tiene una página siguiente (E-Hentai).
     eh_hay_mas: bool,
     posts: Vec<Post>,
@@ -610,6 +616,7 @@ impl FemApp {
             tags,
             page: 0,
             eh_cursors: Vec::new(),
+            eh_clave_busqueda: String::new(),
             eh_hay_mas: true,
             posts: Vec::new(),
             busy: false,
@@ -853,55 +860,101 @@ impl FemApp {
             .collect()
     }
 
+    /// Salto directo a una página (número 1-based de la interfaz).
+    fn saltar_pagina(&mut self, numero: usize) {
+        if numero == 0 {
+            return;
+        }
+        if self.store.perfil.fuente == Source::EHentai && numero > MAX_SALTO_EH {
+            self.status = format!("salto máximo en E-Hentai: {MAX_SALTO_EH} páginas");
+            return;
+        }
+        self.user_search(numero - 1);
+    }
+
+    /// Lee el campo «ir a nº» y salta a esa página (1-based).
+    fn ir_a_pagina_escrita(&mut self) {
+        let texto = std::mem::take(&mut self.page_jump);
+        match texto.trim().parse::<usize>() {
+            Ok(n) if n >= 1 => self.saltar_pagina(n),
+            _ => self.status = "escribe un número de página (1, 2, 3…)".into(),
+        }
+    }
+
     fn start_search(&mut self, page: usize) {
         let mut tags = self.tags.trim().to_string();
         // Sin tags no es un error: se explora lo más reciente de la fuente.
         let explorar = tags.is_empty();
+        let fuente = self.store.perfil.fuente;
         // E-Hentai: el idioma elegido en el combo entra como tag extra.
-        if self.store.perfil.fuente == Source::EHentai && !self.store.perfil.idioma.is_empty() {
+        if fuente == Source::EHentai && !self.store.perfil.idioma.is_empty() {
             tags.push_str(&format!(" language:{}", self.store.perfil.idioma));
         }
         self.gen_id = self.live_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.page = page;
-        // Búsqueda nueva: se olvidan los cursores de la anterior. Al pasar
-        // de página se conservan para reutilizar el `next=` ya conocido.
-        if page == 0 {
-            self.eh_cursors.clear();
-            self.eh_cursors.push(None);
-            self.eh_hay_mas = true;
+        // Caché de cursores de E-Hentai: solo se tira al cambiar de
+        // búsqueda (tags, contenido u orden); si es la misma se conserva
+        // para que saltar entre páginas ya exploradas sea instantáneo.
+        if fuente == Source::EHentai {
+            let clave = format!(
+                "{tags}|{}|{}",
+                self.store.perfil.contenido.label(),
+                self.store.perfil.orden.label()
+            );
+            if clave != self.eh_clave_busqueda || self.eh_cursors.is_empty() {
+                self.eh_cursors.clear();
+                self.eh_cursors.push(None);
+                self.eh_clave_busqueda = clave;
+                self.eh_hay_mas = true;
+            }
         }
-        let cursor = if self.store.perfil.fuente == Source::EHentai {
+        let cursor = if fuente == Source::EHentai && page > 0 {
             self.eh_cursors.get(page).copied().flatten()
         } else {
             None
         };
+        // E-Hentai no pagina por número: si no conocemos el cursor de la
+        // página pedida hay que recorrer los `next=` en segundo plano.
+        let necesita_salto = fuente == Source::EHentai && page > 0 && cursor.is_none();
         self.busy = true;
         self.focus = 0;
         self.focus_scroll = true;
         self.close_viewer();
-        self.status = if explorar {
+        self.status = if necesita_salto {
+            format!("saltando a página {} en E-Hentai…", page + 1)
+        } else if explorar {
             format!(
                 "explorando lo más reciente en {} · {} · {} …",
-                self.store.perfil.fuente.label(),
+                fuente.label(),
                 self.store.perfil.contenido.label(),
                 self.store.perfil.orden.label(),
             )
         } else {
             format!(
                 "buscando «{tags}» en {} · {} · {} …",
-                self.store.perfil.fuente.label(),
+                fuente.label(),
                 self.store.perfil.contenido.label(),
                 self.store.perfil.orden.label(),
             )
         };
-        let job = SearchJob::Fetch {
-            gen_id: self.gen_id,
-            source: self.store.perfil.fuente,
-            tags,
-            page,
-            cursor,
-            rating: self.store.perfil.contenido,
-            sort: self.store.perfil.orden,
+        let job = if necesita_salto {
+            SearchJob::EhSalto {
+                gen_id: self.gen_id,
+                tags,
+                target: page,
+                cursores: self.eh_cursors.clone(),
+                rating: self.store.perfil.contenido,
+            }
+        } else {
+            SearchJob::Fetch {
+                gen_id: self.gen_id,
+                source: fuente,
+                tags,
+                page,
+                cursor,
+                rating: self.store.perfil.contenido,
+                sort: self.store.perfil.orden,
+            }
         };
         if self.tx_search.send(job).is_err() {
             self.status = "el hilo de búsqueda ha muerto".into();
@@ -924,12 +977,27 @@ impl FemApp {
                     };
                     self.evict_thumbs();
                 }
+                Msg::Progreso { gen_id, texto } if gen_id == self.gen_id => {
+                    if self.busy {
+                        self.status = texto;
+                    }
+                }
                 Msg::Posts {
                     gen_id,
                     posts,
                     siguiente,
+                    pagina,
+                    cursores,
                 } if gen_id == self.gen_id => {
                     self.busy = false;
+                    let pedida = self.page;
+                    if let Some(c) = cursores {
+                        self.eh_cursors = c;
+                    }
+                    let salto_corto = pagina.is_some_and(|p| p < pedida);
+                    if let Some(p) = pagina {
+                        self.page = p;
+                    }
                     let posts = self.filtrar_avanzada(posts);
                     let n = posts.len();
                     if debug {
@@ -949,8 +1017,20 @@ impl FemApp {
                     } else {
                         self.eh_hay_mas = true;
                     }
-                    self.status = if n == 0 {
-                        "sin resultados — prueba otros tags".into()
+                    self.status = if salto_corto {
+                        format!(
+                            "última página disponible: {} · {n} resultados",
+                            self.page + 1
+                        )
+                    } else if n == 0 {
+                        if pedida > 0 {
+                            format!(
+                                "sin resultados en la página {} — prueba una anterior",
+                                pedida + 1
+                            )
+                        } else {
+                            "sin resultados — prueba otros tags".into()
+                        }
                     } else {
                         format!("{n} resultados · página {}", self.page + 1)
                     };
@@ -3347,16 +3427,24 @@ impl FemApp {
             let pj = ui.add(
                 egui::TextEdit::singleline(&mut self.page_jump)
                     .hint_text("nº")
-                    .desired_width(44.0),
+                    .desired_width(44.0)
+                    .char_limit(4),
             );
-            if enter && (pj.has_focus() || pj.lost_focus()) {
-                self.enter_consumed = true;
-                if let Ok(n) = self.page_jump.trim().parse::<usize>()
-                    && n >= 1
-                {
-                    self.user_search(n - 1);
+            if pj.changed() {
+                let digitos: String = self
+                    .page_jump
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .take(4)
+                    .collect();
+                if digitos != self.page_jump {
+                    self.page_jump = digitos;
                 }
-                self.page_jump.clear();
+            }
+            let ir_click = ui.button("ir").clicked();
+            if (enter && (pj.has_focus() || pj.lost_focus())) || ir_click {
+                self.enter_consumed = true;
+                self.ir_a_pagina_escrita();
             }
 
             if self.busy {
