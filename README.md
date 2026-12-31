@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.9.9)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.10.0)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -362,6 +362,18 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       miniatura borrosa. El salto de la tira se mantiene fijo mientras
       llegan las imágenes y abrir una tarjeta usa su **id**, no su
       posición (si el listado se refresca, abre el contenido correcto)
+- [x] M46 — v0.10.0: **lavado de cara visual en Android** (estilo
+      Pinterest, con los colores de siempre). Pantalla completa inmersiva
+      de borde a borde —barras del sistema ocultas y respeto al corte de
+      cámara—, cuadrícula **masonry** de proporción natural en Feed, Buscar
+      y Favoritas, tarjetas imagen-first redondeadas con título y acciones
+      debajo, dock inferior flotante con iconos vectoriales, buscador en
+      píldora con chips deslizables, hojas inferiores («Filtrar por»,
+      ajustes, opciones y ficha E-Hentai con portada, artista/subidor y
+      tags buscables), perfil y ajustes renovados, visor con barras de
+      cristal y píldoras de acción, y avisos flotantes en píldora. En
+      escritorio no cambia la interfaz (la ficha E-Hentai mantiene su
+      tarjeta centrada)
 - [x] M45 — v0.9.9: **salto directo de página** en todas las fuentes. En
       Android, fila fija en Buscar con `pág N`, campo `ir a…` y botón `ir`
       (también Enter); en escritorio se arregla `ir a: nº` con botón `ir`.

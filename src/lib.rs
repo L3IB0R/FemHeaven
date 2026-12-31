@@ -48,6 +48,8 @@ pub fn run(cli_tag: Option<String>) -> eframe::Result {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
+    // La actividad (no la Application) es quien tiene ventana/insets.
+    crate::android::guardar_actividad(app.activity_as_ptr());
     // Datos y caché en el almacenamiento privado de la app.
     if let Some(dir) = app.internal_data_path() {
         paths::set_android_files(dir);

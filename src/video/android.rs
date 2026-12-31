@@ -128,14 +128,14 @@ fn tomar_excepcion(env: &mut jni::JNIEnv) -> Option<String> {
     if let Some(ex) = ex {
         let r = env.call_method(&ex, "toString", "()Ljava/lang/String;", &[]);
         limpiar_excepcion(env);
-        if let Ok(v) = r {
-            if let Ok(o) = v.l() {
-                let js = jni::objects::JString::from(o);
-                if let Ok(s) = env.get_string(&js) {
-                    msg = s.to_string_lossy().into_owned();
-                }
-                limpiar_excepcion(env);
+        if let Ok(v) = r
+            && let Ok(o) = v.l()
+        {
+            let js = jni::objects::JString::from(o);
+            if let Ok(s) = env.get_string(&js) {
+                msg = s.to_string_lossy().into_owned();
             }
+            limpiar_excepcion(env);
         }
     }
     Some(msg)
@@ -285,12 +285,12 @@ impl Reproductor {
         if dur_ms > 0 {
             self.dur = dur_ms as f32 / 1000.0;
         }
-        if self.estado.is_empty() {
-            if let Some(e) = self.compartido.error.lock().unwrap().clone() {
-                self.estado = e;
-                self.playing = false;
-                self.bajando = None;
-            }
+        if self.estado.is_empty()
+            && let Some(e) = self.compartido.error.lock().unwrap().clone()
+        {
+            self.estado = e;
+            self.playing = false;
+            self.bajando = None;
         }
         ctx.request_repaint_after(Duration::from_millis(33));
     }

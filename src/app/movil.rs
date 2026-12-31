@@ -11,15 +11,28 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Id, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 
-use super::{Fase, FemApp, GAP, Tab, card_bg};
+use super::{Fase, FemApp, Tab, Tex};
 use crate::booru::{Rating, Sort, Source};
 use crate::data::Lectura;
 
-const NAV_H: f32 = 66.0;
-const HDR_H: f32 = 108.0;
-const TOQUE: f32 = 48.0;
+const HDR_H: f32 = 112.0;
+/// Altura de la barra flotante inferior y su margen respecto al borde.
+const DOCK_H: f32 = 62.0;
+const DOCK_MARGEN: f32 = 12.0;
 /// Ancho (desde el borde izquierdo) en el que empieza el gesto de «atrás».
 const EDGE_ATRAS: f32 = 26.0;
+
+// Paleta del móvil: el lienzo usa el fondo elegido en Perfil; las
+// superficies son un poco más claras, con líneas finas y el acento de
+// la usuaria reservado para lo activo.
+const SUPERFICIE: Color32 = Color32::from_rgb(29, 27, 38);
+const SUPERFICIE_2: Color32 = Color32::from_rgb(41, 38, 53);
+const HOJA: Color32 = Color32::from_rgb(24, 22, 33);
+const LINEA: Color32 = Color32::from_rgb(54, 50, 70);
+const TEXTO: Color32 = Color32::from_rgb(242, 240, 248);
+const APAGADO: Color32 = Color32::from_rgb(162, 158, 178);
+const RADIO_TARJETA: f32 = 18.0;
+const PIE_TARJETA: f32 = 68.0;
 
 /// Colores de acento que se pueden elegir en el perfil.
 const ACENTOS: [(&str, &str); 6] = [
@@ -48,14 +61,6 @@ pub enum Sec {
 }
 
 impl Sec {
-    fn icono(self) -> &'static str {
-        match self {
-            Sec::Feed => "🏠",
-            Sec::Buscar => "🔍",
-            Sec::Favoritas => "⭐",
-            Sec::Perfil => "⚙",
-        }
-    }
     fn label(self) -> &'static str {
         match self {
             Sec::Feed => "Feed",
@@ -99,6 +104,13 @@ pub struct Movil {
     /// Último aviso mostrado y cuándo apareció (para que se desvanezca).
     pub status_visto: String,
     pub status_t0: Option<std::time::Instant>,
+    /// Alto del corte de cámara superior (modo inmersivo), en puntos.
+    pub safe_top: f32,
+    /// Ventana para insistir con el modo inmersivo y medir el corte.
+    pub inmersivo_fin: Option<Instant>,
+    pub inmersivo_prox: Instant,
+    /// Estado de foco anterior: al recuperarlo se reaplica el inmersivo.
+    pub foco_antes: Option<bool>,
 }
 
 impl Default for Movil {
@@ -120,8 +132,51 @@ impl Default for Movil {
             cache_bytes: None,
             status_visto: String::new(),
             status_t0: None,
+            safe_top: 0.0,
+            inmersivo_fin: None,
+            inmersivo_prox: Instant::now(),
+            foco_antes: None,
         }
     }
+}
+
+/// Botón píldora del dock del visor: icono dibujado + etiqueta.
+fn boton_dock_pildora(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: Id,
+    etiqueta: &str,
+    ic: Icono,
+    activo: bool,
+    accent: Color32,
+) -> bool {
+    let resp = ui.interact(rect, id, Sense::click());
+    let p = ui.painter();
+    let (relleno, borde, color) = if activo {
+        (
+            con_alfa(accent, 44),
+            Stroke::new(1.2, con_alfa(accent, 150)),
+            accent,
+        )
+    } else {
+        (con_alfa(SUPERFICIE_2, 200), Stroke::new(1.0, LINEA), TEXTO)
+    };
+    p.rect_filled(rect, rect.height() / 2.0, relleno);
+    p.rect_stroke(rect, rect.height() / 2.0, borde, egui::StrokeKind::Inside);
+    let icono_c = Pos2::new(rect.left() + 26.0, rect.center().y);
+    if ic == Icono::Corazon {
+        pintar_corazon(p, icono_c, 19.0, activo, color, accent, 1.8);
+    } else {
+        pintar_icono(p, icono_c, 20.0, ic, color, 1.8);
+    }
+    p.text(
+        Pos2::new(rect.left() + 44.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        etiqueta,
+        FontId::proportional(13.5),
+        color,
+    );
+    resp.clicked()
 }
 
 /// Selector modal de los ajustes del perfil (estilo hoja de Android).
@@ -136,10 +191,10 @@ pub enum Ajuste {
 impl Ajuste {
     fn titulo(self) -> &'static str {
         match self {
-            Ajuste::Contenido => "contenido",
-            Ajuste::Fuente => "fuente por defecto",
-            Ajuste::Lectura => "modo del visor",
-            Ajuste::Nombre => "tu nombre",
+            Ajuste::Contenido => "Contenido",
+            Ajuste::Fuente => "Fuente por defecto",
+            Ajuste::Lectura => "Modo del visor",
+            Ajuste::Nombre => "Tu nombre",
         }
     }
 }
@@ -166,13 +221,13 @@ fn carga_ventana(app: &FemApp) -> Option<(usize, usize)> {
     (listas < total).then_some((listas, total))
 }
 
-/// Asita de arrastre en la parte de arriba de las hojas: en el móvil
-/// señala que se pueden cerrar deslizando (aquí basta con tocar).
+/// Asita de arrastre centrada en la parte de arriba de las hojas.
 fn asa(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(36.0, 4.0), egui::Sense::hover());
+    let ancho = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ancho, 14.0), egui::Sense::hover());
+    let asa = Rect::from_center_size(r.center(), Vec2::new(42.0, 4.0));
     ui.painter()
-        .rect_filled(r, 2.0, Color32::from_rgb(66, 64, 80));
-    ui.add_space(2.0);
+        .rect_filled(asa, 2.0, Color32::from_rgb(76, 72, 94));
 }
 
 /// Degradado vertical negro (para las barras del visor: se funden con la
@@ -238,10 +293,12 @@ fn zona_progreso(ui: &egui::Ui, zona: Rect, total: usize) -> Option<usize> {
     Some(((f * total as f32) as usize).min(total - 1))
 }
 
-/// Corta un título en dos líneas de `max` caracteres, sin partir palabras.
+/// Corta un título en dos líneas de `max` caracteres, sin partir palabras
+/// y con puntos suspensivos si sobra texto.
 fn dos_lineas(texto: &str, max: usize) -> (String, String) {
     let mut l1 = String::new();
     let mut l2 = String::new();
+    let mut sobro = false;
     for w in texto.split_whitespace() {
         if l2.is_empty() && l1.chars().count() + w.chars().count() < max {
             if !l1.is_empty() {
@@ -254,119 +311,458 @@ fn dos_lineas(texto: &str, max: usize) -> (String, String) {
             }
             l2.push_str(w);
         } else {
+            sobro = true;
             break;
         }
     }
-    if l2.is_empty() && texto.chars().count() > max && l1.is_empty() {
+    if sobro {
+        if !l2.is_empty() {
+            if l2.chars().count() >= max {
+                l2 = l2.chars().take(max.saturating_sub(1)).collect();
+            }
+            l2.push('…');
+        } else if !l1.is_empty() {
+            if l1.chars().count() >= max {
+                l1 = l1.chars().take(max.saturating_sub(1)).collect();
+            }
+            l1.push('…');
+        }
+    }
+    if l1.is_empty() && !texto.is_empty() {
         l1 = texto.chars().take(max).collect();
+        if texto.chars().count() > max {
+            l1.push('…');
+        }
     }
     (l1, l2)
 }
 
-fn chip(ui: &mut egui::Ui, texto: &str, activo: bool, accent: Color32) -> egui::Response {
-    let relleno = if activo {
-        accent.gamma_multiply(0.28)
-    } else {
-        Color32::from_rgb(38, 36, 48)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Icono {
+    Casa,
+    Lupa,
+    Corazon,
+    Usuario,
+    Atras,
+    Siguiente,
+    Mas,
+    Guardar,
+    Cerrar,
+    Abrir,
+    Recargar,
+}
+
+/// Dibuja un icono de línea sencillo y coherente con el resto de la app.
+fn pintar_icono(p: &egui::Painter, c: Pos2, tam: f32, ic: Icono, color: Color32, grosor: f32) {
+    let s = tam / 20.0;
+    let st = Stroke::new(grosor, color);
+    let pt = |x: f32, y: f32| Pos2::new(c.x + x * s, c.y + y * s);
+    let linea = |pts: &[(f32, f32)]| {
+        let v: Vec<Pos2> = pts.iter().map(|&(x, y)| pt(x, y)).collect();
+        p.add(egui::Shape::line(v, st));
     };
-    let borde = if activo {
-        accent
+    match ic {
+        Icono::Casa => {
+            linea(&[(-8.5, -0.5), (0.0, -8.5), (8.5, -0.5)]);
+            linea(&[
+                (-6.2, -1.2),
+                (-6.2, 8.2),
+                (-1.7, 8.2),
+                (-1.7, 3.2),
+                (1.7, 3.2),
+                (1.7, 8.2),
+                (6.2, 8.2),
+                (6.2, -1.2),
+            ]);
+        }
+        Icono::Lupa => {
+            p.circle_stroke(pt(-1.2, -1.2), 5.6 * s, st);
+            p.line_segment([pt(3.4, 3.4), pt(8.5, 8.5)], st);
+        }
+        Icono::Corazon => {
+            let mut v = Vec::with_capacity(42);
+            for i in 0..=40 {
+                let t = i as f32 / 40.0 * std::f32::consts::TAU;
+                let x = 16.0 * t.sin().powi(3);
+                let y = -(13.0 * t.cos()
+                    - 5.0 * (2.0 * t).cos()
+                    - 2.0 * (3.0 * t).cos()
+                    - (4.0 * t).cos());
+                v.push(pt(x * 0.55, y * 0.55 + 0.6));
+            }
+            p.add(egui::Shape::line(v, st));
+        }
+        Icono::Usuario => {
+            p.circle_stroke(pt(0.0, -4.6), 3.8 * s, st);
+            linea(&[
+                (-8.0, 8.6),
+                (-7.2, 4.4),
+                (-4.8, 1.8),
+                (0.0, 1.0),
+                (4.8, 1.8),
+                (7.2, 4.4),
+                (8.0, 8.6),
+            ]);
+        }
+        Icono::Atras => {
+            linea(&[(3.2, -7.2), (-4.0, 0.0), (3.2, 7.2)]);
+        }
+        Icono::Mas => {
+            for x in [-6.2, 0.0, 6.2] {
+                p.circle_filled(pt(x, 0.0), 1.9 * s, color);
+            }
+        }
+        Icono::Guardar => {
+            p.line_segment([pt(0.0, -8.0), pt(0.0, 3.0)], st);
+            linea(&[(-4.2, -0.8), (0.0, 3.4), (4.2, -0.8)]);
+            linea(&[(-7.5, 5.0), (-7.5, 8.0), (7.5, 8.0), (7.5, 5.0)]);
+        }
+        Icono::Cerrar => {
+            p.line_segment([pt(-6.2, -6.2), pt(6.2, 6.2)], st);
+            p.line_segment([pt(6.2, -6.2), pt(-6.2, 6.2)], st);
+        }
+        Icono::Siguiente => {
+            linea(&[(-3.2, -7.2), (4.0, 0.0), (-3.2, 7.2)]);
+        }
+        Icono::Abrir => {
+            p.line_segment([pt(-6.0, 6.0), pt(5.4, -5.4)], st);
+            linea(&[(-1.4, -6.2), (6.2, -6.2), (6.2, 1.4)]);
+        }
+        Icono::Recargar => {
+            let mut pts = Vec::with_capacity(30);
+            for i in 0..=26 {
+                let t = -2.4 + i as f32 / 26.0 * 4.7;
+                pts.push(pt(6.6 * t.cos(), 6.6 * t.sin()));
+            }
+            p.add(egui::Shape::line(pts, st));
+            linea(&[(3.2, -8.4), (7.0, -4.4), (2.2, -2.2)]);
+        }
+    }
+}
+
+/// Corazón vectorial: contorno o relleno según `relleno`.
+fn pintar_corazon(
+    p: &egui::Painter,
+    c: Pos2,
+    tam: f32,
+    relleno: bool,
+    color: Color32,
+    accent: Color32,
+    grosor: f32,
+) {
+    let s = tam / 20.0;
+    let mut pts = Vec::with_capacity(41);
+    for i in 0..=40 {
+        let t = i as f32 / 40.0 * std::f32::consts::TAU;
+        let x = 16.0 * t.sin().powi(3);
+        let y = -(13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos());
+        pts.push(Pos2::new(c.x + x * 0.55 * s, c.y + (y * 0.55 + 0.6) * s));
+    }
+    if relleno {
+        let mut m = egui::Mesh::default();
+        m.colored_vertex(c, accent);
+        for pt in &pts {
+            m.colored_vertex(*pt, accent);
+        }
+        let n = pts.len();
+        for i in 0..n {
+            m.add_triangle(0, (i + 1) as u32, ((i + 1) % n + 1) as u32);
+        }
+        p.add(egui::Shape::mesh(m));
     } else {
-        Color32::from_rgb(60, 58, 74)
+        p.add(egui::Shape::line(pts, Stroke::new(grosor, color)));
+    }
+}
+
+/// Mismo color con otra transparencia.
+fn con_alfa(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Recorta la textura para llenar un rectángulo sin deformarla.
+fn uv_recorte(tw: usize, th: usize, ratio_caja: f32) -> Rect {
+    if tw == 0 || th == 0 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    let ratio_tex = th as f32 / tw as f32;
+    if (ratio_tex - ratio_caja).abs() < 0.01 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    if ratio_tex > ratio_caja {
+        let frac = ratio_caja / ratio_tex;
+        let m = (1.0 - frac) / 2.0;
+        Rect::from_min_max(Pos2::new(0.0, m), Pos2::new(1.0, 1.0 - m))
+    } else {
+        let frac = ratio_tex / ratio_caja;
+        let m = (1.0 - frac) / 2.0;
+        Rect::from_min_max(Pos2::new(m, 0.0), Pos2::new(1.0 - m, 1.0))
+    }
+}
+
+/// Título visible de una tarjeta: el propio si existe; si no, los tags.
+fn titulo_post(p: &crate::booru::Post) -> &str {
+    if !p.titulo.is_empty() && (p.fuente == Source::EHentai || p.titulo != "galería desde enlace")
+    {
+        &p.titulo
+    } else {
+        p.tags.trim()
+    }
+}
+
+/// Alto (sin el pie) de la miniatura en la cuadrícula masonry.
+fn aspecto_post(p: &crate::booru::Post, thumbs: &HashMap<(Source, u64), Tex>) -> f32 {
+    match thumbs.get(&(p.fuente, p.id)) {
+        Some(t) if t.w > 0 && t.h > 0 => (t.h as f32 / t.w as f32).clamp(0.80, 1.85),
+        _ => match p.fuente {
+            Source::EHentai => 1.42,
+            _ if p.is_video => 1.0,
+            _ => 1.30,
+        },
+    }
+}
+
+/// Marco de hoja inferior pegada al borde de abajo, con esquinas grandes
+/// arriba. `entera` la deja redondeada también abajo (cuando flota).
+fn marco_inferior(entera: bool) -> egui::Frame {
+    let radio = if entera {
+        egui::CornerRadius::same(28)
+    } else {
+        egui::CornerRadius {
+            nw: 28,
+            ne: 28,
+            sw: 0,
+            se: 0,
+        }
+    };
+    egui::Frame::new()
+        .fill(HOJA)
+        .corner_radius(radio)
+        .stroke(Stroke::new(1.0, LINEA))
+        .inner_margin(egui::Margin {
+            left: 18,
+            right: 18,
+            top: 6,
+            bottom: 22,
+        })
+        .outer_margin(egui::Margin::ZERO)
+}
+
+/// Botón redondo de icono dibujado (cabeceras, visor, acciones).
+fn boton_icono_redondo(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: Id,
+    ic: Icono,
+    relleno: Color32,
+    borde: Stroke,
+    color: Color32,
+) -> bool {
+    let resp = ui.interact(rect, id, Sense::click());
+    let p = ui.painter();
+    let radio = rect.width().min(rect.height()) / 2.0;
+    p.rect_filled(rect, radio, relleno);
+    if borde != Stroke::NONE {
+        p.rect_stroke(rect, radio, borde, egui::StrokeKind::Inside);
+    }
+    pintar_icono(
+        p,
+        rect.center(),
+        rect.width().min(rect.height()) * 0.44,
+        ic,
+        color,
+        1.8,
+    );
+    resp.clicked()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EstiloBoton {
+    Primario,
+    Secundario,
+    Suave,
+}
+
+fn boton_p(
+    texto: impl Into<String>,
+    estilo: EstiloBoton,
+    accent: Color32,
+) -> egui::Button<'static> {
+    let (relleno, borde, color) = match estilo {
+        EstiloBoton::Primario => (accent, Stroke::NONE, Color32::from_rgb(18, 15, 24)),
+        EstiloBoton::Secundario => (SUPERFICIE_2, Stroke::new(1.0, LINEA), TEXTO),
+        EstiloBoton::Suave => (
+            accent.gamma_multiply(0.16),
+            Stroke::new(1.0, accent.gamma_multiply(0.45)),
+            accent,
+        ),
+    };
+    egui::Button::new(RichText::new(texto.into()).size(15.5).strong().color(color))
+        .fill(relleno)
+        .stroke(borde)
+        .corner_radius(999.0)
+        .min_size(Vec2::new(0.0, 46.0))
+}
+
+/// Campo de texto redondeado tipo píldora.
+fn campo_pildora(
+    ui: &mut egui::Ui,
+    texto: &mut String,
+    hint: &str,
+    ancho: f32,
+    alto: f32,
+    tam: f32,
+) -> egui::Response {
+    // La píldora se dimensiona a mano (alto exacto) y el campo de texto se
+    // centra dentro: el TextEdit trae su propia altura y desbordaría.
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ancho, alto), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, alto / 2.0, SUPERFICIE);
+    p.rect_stroke(
+        rect,
+        alto / 2.0,
+        Stroke::new(1.0, LINEA),
+        egui::StrokeKind::Inside,
+    );
+    let edit_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 16.0, rect.top()),
+        Pos2::new(rect.right() - 16.0, rect.bottom()),
+    );
+    let mut resp = None;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(edit_rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+        |ui| {
+            resp = Some(
+                ui.add(
+                    egui::TextEdit::singleline(texto)
+                        .frame(egui::Frame::NONE)
+                        .hint_text(hint)
+                        .font(FontId::proportional(tam))
+                        .desired_width(edit_rect.width()),
+                ),
+            );
+        },
+    );
+    let r = resp.expect("el campo siempre se pinta");
+    if ui.input(|i| i.pointer.any_click()) && ui.rect_contains_pointer(rect) {
+        r.request_focus();
+    }
+    r
+}
+
+fn chip(ui: &mut egui::Ui, texto: &str, activo: bool, accent: Color32) -> egui::Response {
+    let (relleno, borde, color) = if activo {
+        (accent, Stroke::NONE, Color32::from_rgb(18, 15, 24))
+    } else {
+        (
+            SUPERFICIE_2,
+            Stroke::new(1.0, LINEA),
+            Color32::from_rgb(214, 210, 228),
+        )
     };
     ui.add(
-        egui::Button::new(RichText::new(texto).size(14.0).color(if activo {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(210, 208, 220)
-        }))
-        .fill(relleno)
-        .stroke(Stroke::new(1.0, borde))
-        .corner_radius(999.0)
-        .min_size(Vec2::new(0.0, 34.0)),
+        egui::Button::new(RichText::new(texto).size(14.0).strong().color(color))
+            .fill(relleno)
+            .stroke(borde)
+            .corner_radius(999.0)
+            .min_size(Vec2::new(0.0, 38.0)),
     )
 }
 
-/// Tarjeta de ajustes con un título pequeño en acento y filas dentro.
-fn tarjeta_ajustes(
-    ui: &mut egui::Ui,
-    titulo: &str,
-    accent: Color32,
-    contenido: impl FnOnce(&mut egui::Ui),
-) {
-    ui.add_space(14.0);
-    ui.label(
-        RichText::new(titulo.to_uppercase())
-            .size(11.0)
-            .strong()
-            .color(accent.gamma_multiply(0.9)),
-    );
-    ui.add_space(5.0);
-    egui::Frame::new()
-        .fill(card_bg())
-        .corner_radius(16.0)
-        .inner_margin(egui::Margin::symmetric(12, 2))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-            // Todas las tarjetas ocupan el ancho completo, aunque su
-            // contenido (p. ej. las píldoras de estadísticas) sea menor.
-            ui.set_min_width(ui.available_width());
-            contenido(ui);
-        });
+/// Título de sección del perfil, sin mayúsculas diminutas ni cajas.
+fn titulo_seccion(ui: &mut egui::Ui, texto: &str) {
+    ui.add_space(18.0);
+    ui.label(RichText::new(texto).size(18.0).strong().color(TEXTO));
+    ui.add_space(4.0);
 }
 
-/// Fila de ajustes estilo Android: etiqueta a la izquierda, valor en
-/// acento y «›» a la derecha, con una línea fina de separación.
-fn fila_ajuste(
+/// Fila limpia estilo ajustes: etiqueta, valor a la derecha y «›».
+fn fila_limpia(
     ui: &mut egui::Ui,
     etiqueta: &str,
     valor: &str,
-    accent: Color32,
     flecha: bool,
     ultima: bool,
 ) -> egui::Response {
     let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::click());
     let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(
-            rect.shrink2(Vec2::new(0.0, 3.0)),
-            10.0,
-            Color32::from_white_alpha(8),
-        );
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, 12.0, Color32::from_white_alpha(6));
     }
     p.text(
-        Pos2::new(rect.left() + 4.0, rect.center().y),
+        Pos2::new(rect.left() + 2.0, rect.center().y),
         Align2::LEFT_CENTER,
         etiqueta,
         FontId::proportional(16.0),
-        Color32::from_rgb(236, 234, 244),
+        TEXTO,
     );
     if !valor.is_empty() {
         p.text(
-            Pos2::new(rect.right() - 22.0, rect.center().y),
+            Pos2::new(
+                rect.right() - if flecha { 24.0 } else { 2.0 },
+                rect.center().y,
+            ),
             Align2::RIGHT_CENTER,
             valor,
             FontId::proportional(14.0),
-            accent,
+            APAGADO,
         );
     }
     if flecha {
-        p.text(
-            Pos2::new(rect.right() - 4.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            "›",
-            FontId::proportional(19.0),
-            Color32::from_rgb(120, 118, 138),
+        let c = Pos2::new(rect.right() - 10.0, rect.center().y);
+        let color = Color32::from_rgb(130, 126, 150);
+        p.line_segment(
+            [Pos2::new(c.x - 3.0, c.y - 5.0), Pos2::new(c.x + 2.0, c.y)],
+            Stroke::new(1.6, color),
+        );
+        p.line_segment(
+            [Pos2::new(c.x - 3.0, c.y + 5.0), Pos2::new(c.x + 2.0, c.y)],
+            Stroke::new(1.6, color),
         );
     }
     if !ultima {
         p.line_segment(
             [
-                Pos2::new(rect.left() + 4.0, rect.bottom() - 0.5),
-                Pos2::new(rect.right() - 4.0, rect.bottom() - 0.5),
+                Pos2::new(rect.left() + 2.0, rect.bottom() - 0.5),
+                Pos2::new(rect.right() - 2.0, rect.bottom() - 0.5),
             ],
-            Stroke::new(1.0, Color32::from_rgb(46, 44, 58)),
+            Stroke::new(1.0, Color32::from_rgb(38, 36, 50)),
+        );
+    }
+    resp
+}
+
+/// Fila de selección estilo «Filtrar por»: texto grande y círculo de
+/// selección a la derecha.
+fn fila_radio(ui: &mut egui::Ui, texto: &str, activo: bool, accent: Color32) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, 12.0, Color32::from_white_alpha(6));
+    }
+    p.text(
+        Pos2::new(rect.left() + 4.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        texto,
+        FontId::proportional(16.5),
+        if activo {
+            TEXTO
+        } else {
+            Color32::from_rgb(224, 221, 236)
+        },
+    );
+    let centro = Pos2::new(rect.right() - 18.0, rect.center().y);
+    if activo {
+        p.circle_filled(centro, 10.0, accent);
+        p.circle_filled(centro, 4.0, Color32::from_rgb(18, 15, 24));
+    } else {
+        p.circle_stroke(
+            centro,
+            10.0,
+            Stroke::new(1.5, Color32::from_rgb(96, 92, 116)),
         );
     }
     resp
@@ -377,12 +773,44 @@ impl FemApp {
     // Entrada de la interfaz táctil
     // ------------------------------------------------------------------
 
+    /// Pide el modo inmersivo real al arrancar y cada vez que la app
+    /// recupera el foco, y aprovecha para medir el corte de cámara.
+    fn movil_inmersivo(&mut self, ui: &egui::Ui) {
+        let ahora = Instant::now();
+        let foco = ui.input(|i| i.focused);
+        if self.movil.foco_antes.is_none() {
+            self.movil.foco_antes = Some(foco);
+            self.movil.inmersivo_fin = Some(ahora + Duration::from_millis(1800));
+            self.movil.inmersivo_prox = ahora;
+        } else if self.movil.foco_antes != Some(foco) {
+            self.movil.foco_antes = Some(foco);
+            if foco {
+                self.movil.inmersivo_fin = Some(ahora + Duration::from_millis(1200));
+                self.movil.inmersivo_prox = ahora;
+            }
+        }
+        if let Some(fin) = self.movil.inmersivo_fin {
+            if ahora >= self.movil.inmersivo_prox {
+                if let Ok(Some(top)) = crate::android::pantalla_inmersiva() {
+                    self.movil.safe_top = top;
+                }
+                self.movil.inmersivo_prox = ahora + Duration::from_millis(170);
+            }
+            if ahora >= fin {
+                self.movil.inmersivo_fin = None;
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(180));
+            }
+        }
+    }
+
     pub(super) fn ui_movil(&mut self, ui: &mut egui::Ui) {
         self.enter_consumed = false;
         self.drain();
         if self.busy || self.full_loading {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
+        self.movil_inmersivo(ui);
 
         // Atrás: tecla física (winit la mapea a BrowserBack) o gesto desde
         // el borde izquierdo (el gesto del sistema no llega a la capa nativa).
@@ -451,33 +879,24 @@ impl FemApp {
             return;
         }
 
-        // Reparto manual del espacio: cabecera arriba, barra de secciones
-        // abajo y contenido en medio. (Los paneles anidados de egui no
-        // restaban altura dentro del `Ui` de eframe.)
+        // Lienzo de borde a borde: el contenido llega hasta abajo y pasa
+        // por detrás del dock flotante, como en las capturas.
         let full = ui.max_rect();
+        let safe = self.movil.safe_top;
         let hdr_h = if matches!(self.movil.sec, Sec::Feed | Sec::Buscar) {
-            HDR_H
+            HDR_H + safe
         } else {
-            0.0
+            safe + 8.0
         };
         let cab = Rect::from_min_max(full.left_top(), Pos2::new(full.right(), full.top() + hdr_h));
-        let nav = Rect::from_min_max(
-            Pos2::new(full.left(), full.bottom() - NAV_H),
-            full.right_bottom(),
-        );
         let contenido = Rect::from_min_max(
-            Pos2::new(full.left() + 10.0, cab.bottom() + 6.0),
-            Pos2::new(full.right() - 10.0, nav.top() - 4.0),
+            Pos2::new(full.left() + 12.0, cab.bottom() + 8.0),
+            Pos2::new(full.right() - 12.0, full.bottom()),
         );
 
-        ui.painter()
-            .rect_filled(full, 0.0, Color32::from_rgb(13, 12, 17));
-        ui.painter()
-            .rect_filled(cab, 0.0, Color32::from_rgb(24, 23, 32));
-        ui.painter()
-            .rect_filled(nav, 0.0, Color32::from_rgb(18, 17, 24));
+        ui.painter().rect_filled(full, 0.0, self.bg);
 
-        if hdr_h > 0.0 {
+        if matches!(self.movil.sec, Sec::Feed | Sec::Buscar) {
             ui.scope_builder(egui::UiBuilder::new().max_rect(cab), |ui| {
                 self.movil_cabecera_busqueda(ui);
             });
@@ -491,9 +910,11 @@ impl FemApp {
                 Sec::Perfil => self.movil_perfil(ui),
             },
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
-            self.movil_nav(ui);
-        });
+        self.movil_nav(ui, full);
+
+        if self.movil.filtros {
+            self.movil_filtros_hoja(ui.ctx());
+        }
 
         // Vista previa de galería E-Hentai (si está abierta).
         self.eh_vista_ui(ui.ctx());
@@ -503,73 +924,108 @@ impl FemApp {
     }
 
     // ------------------------------------------------------------------
-    // Navegación
+    // Navegación (dock flotante)
     // ------------------------------------------------------------------
 
-    fn movil_nav(&mut self, ui: &mut egui::Ui) {
+    fn movil_nav(&mut self, ui: &mut egui::Ui, full: Rect) {
         let accent = self.accent;
-        egui::Frame::new()
-            .fill(Color32::from_rgb(18, 17, 24))
-            .inner_margin(egui::Margin::symmetric(4, 4))
-            .show(ui, |ui| {
-                let base = ui.max_rect();
-                let w = (base.width() - 8.0) / 4.0;
-                let alto = NAV_H - 10.0;
-                // Píldora que se desliza al cambiar de sección en vez de
-                // saltar de golpe.
-                let objetivo = match self.movil.sec {
+        let ancho = (full.width() - 32.0).clamp(240.0, 344.0);
+        let dock = Rect::from_min_size(
+            Pos2::new(
+                full.center().x - ancho / 2.0,
+                full.bottom() - DOCK_H - DOCK_MARGEN,
+            ),
+            Vec2::new(ancho, DOCK_H),
+        );
+        let actual = self.movil.sec;
+        let mut ir: Option<Sec> = None;
+        egui::Area::new(Id::unique("fh_dock"))
+            .order(egui::Order::Middle)
+            .fixed_pos(dock.left_top())
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                let (base, _) = ui.allocate_exact_size(dock.size(), Sense::hover());
+                let p = ui.painter();
+                // Sombra suave y cuerpo de cristal oscuro.
+                p.rect_filled(
+                    base.translate(Vec2::new(0.0, 3.0)),
+                    DOCK_H / 2.0,
+                    Color32::from_black_alpha(130),
+                );
+                p.rect_filled(base, DOCK_H / 2.0, con_alfa(SUPERFICIE, 244));
+                p.rect_stroke(
+                    base,
+                    DOCK_H / 2.0,
+                    Stroke::new(1.0, LINEA),
+                    egui::StrokeKind::Inside,
+                );
+                let w = (base.width() - 12.0) / 4.0;
+                let alto = base.height() - 10.0;
+                let objetivo = match actual {
                     Sec::Feed => 0.0,
                     Sec::Buscar => 1.0,
                     Sec::Favoritas => 2.0,
                     Sec::Perfil => 3.0,
                 } * w;
-                let x = ui.ctx().animate_value_with_time(
-                    egui::Id::unique("fh_nav_pill"),
-                    objetivo,
-                    0.16,
-                );
+                let x = ui
+                    .ctx()
+                    .animate_value_with_time(Id::unique("fh_nav_pill"), objetivo, 0.16);
                 let pildora = Rect::from_min_size(
-                    Pos2::new(base.left() + 4.0 + x, base.top() + 5.0),
-                    Vec2::new(w - 6.0, alto),
+                    Pos2::new(base.left() + 6.0 + x, base.top() + 5.0),
+                    Vec2::new(w - 4.0, alto),
                 );
-                ui.painter()
-                    .rect_filled(pildora, 13.0, accent.gamma_multiply(0.16));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    let actual = self.movil.sec;
-                    for sec in [Sec::Feed, Sec::Buscar, Sec::Favoritas, Sec::Perfil] {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(w, alto), Sense::click());
-                        let activo = sec == actual;
-                        let color = if activo {
-                            accent
-                        } else {
-                            Color32::from_rgb(150, 148, 165)
-                        };
-                        ui.painter().text(
-                            rect.center() - Vec2::new(0.0, 10.0),
-                            Align2::CENTER_CENTER,
-                            sec.icono(),
-                            FontId::proportional(19.0),
+                p.rect_filled(pildora, alto / 2.0, con_alfa(accent, 40));
+                for (i, sec) in [Sec::Feed, Sec::Buscar, Sec::Favoritas, Sec::Perfil]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let r = Rect::from_min_size(
+                        Pos2::new(base.left() + 6.0 + i as f32 * w, base.top() + 5.0),
+                        Vec2::new(w, alto),
+                    );
+                    let resp = ui.interact(r, Id::unique(("fh_dock_item", i)), Sense::click());
+                    let activo = sec == actual;
+                    let color = if activo { accent } else { APAGADO };
+                    let ic = match sec {
+                        Sec::Feed => Icono::Casa,
+                        Sec::Buscar => Icono::Lupa,
+                        Sec::Favoritas => Icono::Corazon,
+                        Sec::Perfil => Icono::Usuario,
+                    };
+                    if sec == Sec::Favoritas && activo {
+                        pintar_corazon(
+                            p,
+                            r.center() - Vec2::new(0.0, 8.0),
+                            22.0,
+                            true,
                             color,
+                            accent,
+                            1.8,
                         );
-                        ui.painter().text(
-                            rect.center() + Vec2::new(0.0, 13.0),
-                            Align2::CENTER_CENTER,
-                            sec.label(),
-                            FontId::proportional(10.0),
-                            color,
-                        );
-                        if resp.clicked() && !activo {
-                            self.movil_ir(sec);
-                        }
+                    } else {
+                        pintar_icono(p, r.center() - Vec2::new(0.0, 8.0), 22.0, ic, color, 1.8);
                     }
-                });
+                    p.text(
+                        r.center() + Vec2::new(0.0, 15.0),
+                        Align2::CENTER_CENTER,
+                        sec.label(),
+                        FontId::proportional(10.5),
+                        color,
+                    );
+                    if resp.clicked() && !activo {
+                        ir = Some(sec);
+                    }
+                }
             });
+        if let Some(sec) = ir {
+            self.movil_ir(sec);
+        }
     }
 
     pub(super) fn movil_ir(&mut self, sec: Sec) {
         self.movil.hoja = None;
+        self.movil.ajuste = None;
+        self.movil.filtros = false;
         self.eh_vista = None;
         self.movil.sec = sec;
         match sec {
@@ -622,39 +1078,44 @@ impl FemApp {
 
     fn movil_cabecera_busqueda(&mut self, ui: &mut egui::Ui) {
         let accent = self.accent;
+        ui.add_space(self.movil.safe_top + 6.0);
         egui::Frame::new()
-            .fill(Color32::from_rgb(24, 23, 32))
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .inner_margin(egui::Margin::symmetric(12, 0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let mut enter = false;
                     let es_enlace = super::enlace_eh(&self.tags).is_some();
-                    let edit = ui.add_sized(
-                        Vec2::new(ui.available_width() - 58.0, 44.0),
-                        egui::TextEdit::singleline(&mut self.tags)
-                            .hint_text(if es_enlace {
-                                "enlace de E-Hentai: pulsa ↗"
-                            } else {
-                                "buscar tags… · vacío = recientes"
-                            })
-                            .font(FontId::proportional(17.0)),
+                    let field_w = (ui.available_width() - 46.0 - 8.0).max(80.0);
+                    let edit = campo_pildora(
+                        ui,
+                        &mut self.tags,
+                        if es_enlace {
+                            "enlace de E-Hentai: pulsa abrir"
+                        } else {
+                            "Buscar tags o pegar enlace…"
+                        },
+                        field_w,
+                        46.0,
+                        15.5,
                     );
                     if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         enter = true;
                     }
-                    let go = ui.add_sized(
-                        Vec2::new(48.0, 44.0),
-                        egui::Button::new(
-                            RichText::new(if es_enlace { "↗" } else { "🔍" }).size(20.0),
-                        )
-                        .fill(accent.gamma_multiply(0.25))
-                        .stroke(Stroke::new(1.0, accent))
-                        .corner_radius(12.0),
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                    let go = boton_icono_redondo(
+                        ui,
+                        r,
+                        Id::unique("fh_buscar_go"),
+                        if es_enlace { Icono::Abrir } else { Icono::Lupa },
+                        accent,
+                        Stroke::NONE,
+                        Color32::from_rgb(18, 15, 24),
                     );
-                    if (go.clicked() || enter) && es_enlace {
+                    if (go || enter) && es_enlace {
                         // Un enlace pegado abre esa galería directamente.
                         self.abrir_enlace();
-                    } else if go.clicked() || enter {
+                    } else if go || enter {
                         // Buscar siempre busca el texto escrito (si está
                         // vacío, explora lo más reciente): se pasa a la
                         // sección Buscar para que se vean los resultados.
@@ -665,13 +1126,15 @@ impl FemApp {
                         self.user_search(0);
                     }
                 });
-                // Chips de fuente deslizables.
+                ui.add_space(8.0);
+                // Chips de fuente deslizables, altos y muy redondeados.
                 egui::ScrollArea::horizontal()
                     .id_salt("chips_fuente")
                     .auto_shrink([false, true])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             for s in Source::EN_COMBO {
                                 if chip(ui, s.label(), self.store.perfil.fuente == s, accent)
                                     .clicked()
@@ -688,6 +1151,7 @@ impl FemApp {
                             }
                         });
                     });
+                ui.add_space(6.0);
             });
     }
 
@@ -701,15 +1165,26 @@ impl FemApp {
         if count == 0 {
             let texto = self.mensaje_vacio(modo);
             ui.vertical_centered(|ui| {
-                ui.add_space(60.0);
-                ui.label(
-                    RichText::new(texto)
-                        .size(18.0)
-                        .color(Color32::from_rgb(170, 168, 186)),
+                ui.add_space(90.0);
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 32.0, SUPERFICIE);
+                pintar_icono(
+                    ui.painter(),
+                    r.center(),
+                    28.0,
+                    match modo {
+                        Modo::Feed => Icono::Casa,
+                        Modo::Buscar => Icono::Lupa,
+                        Modo::Favoritas => Icono::Corazon,
+                    },
+                    APAGADO,
+                    1.8,
                 );
+                ui.add_space(14.0);
+                ui.label(RichText::new(texto).size(16.0).color(APAGADO));
                 if self.busy {
-                    ui.add_space(12.0);
-                    ui.add(egui::Spinner::new().size(28.0));
+                    ui.add_space(14.0);
+                    ui.add(egui::Spinner::new().size(26.0).color(accent));
                 }
             });
             return;
@@ -720,94 +1195,246 @@ impl FemApp {
         // el toque, el índice abriría otra galería.
         let mut abrir: Option<(Source, u64)> = None;
         let mut abrio = false;
+        let mut fav_idx: Option<usize> = None;
+        let mut hoja_local: Option<usize> = None;
+        let mut pulso_local = false;
 
         egui::ScrollArea::vertical()
             .id_salt(("grid", modo, self.movil.grid_gen))
             .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 if modo == Modo::Feed && self.movil_seguir_leyendo(ui) {
                     // Se abrió una galería: la lista activa ya no es esta.
                     abrio = true;
                     return;
                 }
-                ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
+
+                let sep = 12.0;
                 let inner = ui.available_width();
-                let cols = if inner >= 600.0 { 3 } else { 2 };
-                let cell = ((inner - GAP * (cols - 1) as f32) / cols as f32).max(60.0);
-                let rows = count.div_ceil(cols);
-                for row in 0..rows {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
-                        let start = row * cols;
-                        let end = (start + cols).min(count);
-                        for idx in start..end {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::new(cell, cell), Sense::hover());
-                            let p = &self.active_list()[idx];
-                            // Id estable por tarjeta: si dependiera del orden,
-                            // egui avisaba de «rect cambió de id» al refrescar.
-                            let resp = ui.interact(
-                                rect,
-                                egui::Id::unique(("fh_celda", p.fuente.label(), p.id)),
-                                Sense::click(),
-                            );
-                            let is_fav = self.store.find_favorita(p.fuente, p.id).is_some();
-                            super::paint_cell(
-                                ui,
-                                rect,
-                                &resp,
-                                p,
-                                &self.thumbs,
-                                false,
-                                is_fav,
-                                accent,
-                            );
-                            let pid = (p.fuente, p.id);
-                            // Toque largo (650 ms sin mover el dedo):
-                            // abre la hoja de opciones de esa tarjeta.
-                            let pos = ui.input(|i| i.pointer.interact_pos());
-                            if let (Some(t0), Some(origen), Some(pos)) =
-                                (self.movil.presion, self.movil.presion_pos, pos)
-                                && !self.movil.pulso_hecho
-                                && t0.elapsed() >= Duration::from_millis(650)
-                                && (pos - origen).length() < 22.0
-                                && ui.input(|i| i.pointer.any_down())
-                                && rect.contains(pos)
-                            {
-                                self.movil.pulso_hecho = true;
-                                self.movil.hoja = Some(idx);
-                            }
-                            if resp.clicked() && !self.movil.pulso_hecho {
-                                abrir.get_or_insert(pid);
+                let cols = if inner >= 560.0 { 3 } else { 2 };
+                let cell_w = ((inner - sep * (cols - 1) as f32) / cols as f32).max(80.0);
+
+                // Masonry: cada tarjeta conserva la proporción natural de
+                // su miniatura y entra en la columna que esté más corta.
+                let mut y_col = vec![0.0f32; cols];
+                let mut sitios: Vec<(f32, f32, f32)> = Vec::with_capacity(count);
+                {
+                    let lista = self.active_list();
+                    for p in lista.iter().take(count) {
+                        let img_h = cell_w * aspecto_post(p, &self.thumbs);
+                        let alto = img_h + PIE_TARJETA;
+                        let mut c = 0;
+                        for j in 1..cols {
+                            if y_col[j] < y_col[c] - 0.5 {
+                                c = j;
                             }
                         }
-                    });
+                        sitios.push((c as f32 * (cell_w + sep), y_col[c], img_h));
+                        y_col[c] += alto + sep;
+                    }
                 }
+                let alto_cols = y_col.iter().cloned().fold(0.0f32, f32::max);
+                let (canvas, _) = ui.allocate_exact_size(
+                    Vec2::new(inner, (alto_cols - sep).max(40.0)),
+                    Sense::hover(),
+                );
+                let base = canvas.min;
+                let ahora = ui.ctx().input(|i| i.time) as f32;
+                let pos_dedo = ui.input(|i| i.pointer.interact_pos());
+                let dedo_abajo = ui.input(|i| i.pointer.any_down());
+                let presion = self.movil.presion;
+                let presion_pos = self.movil.presion_pos;
+                let pulso_hecho = self.movil.pulso_hecho;
+
+                for (idx, ((x, y, img_h), p)) in sitios
+                    .iter()
+                    .zip(self.active_list().iter().take(count))
+                    .enumerate()
+                {
+                    let (x, y, img_h) = (*x, *y, *img_h);
+                    let card = Rect::from_min_size(
+                        base + Vec2::new(x, y),
+                        Vec2::new(cell_w, img_h + PIE_TARJETA),
+                    );
+                    let img = Rect::from_min_size(card.min, Vec2::new(cell_w, img_h));
+                    let is_fav = self.store.find_favorita(p.fuente, p.id).is_some();
+                    let painter = ui
+                        .painter()
+                        .with_clip_rect(canvas.expand2(Vec2::new(2.0, 2.0)));
+
+                    // Miniatura grande con esquinas muy redondeadas, sin
+                    // borde ni pie negro encima.
+                    match self.thumbs.get(&(p.fuente, p.id)) {
+                        Some(t) if t.w > 0 && t.h > 0 => {
+                            let uv = uv_recorte(t.w, t.h, img_h / cell_w);
+                            egui::Image::new(&t.handle)
+                                .corner_radius(RADIO_TARJETA)
+                                .uv(uv)
+                                .fit_to_exact_size(img.size())
+                                .paint_at(ui, img);
+                        }
+                        _ => {
+                            let pulso = 0.5 + 0.5 * (ahora * 2.2).sin();
+                            painter.rect_filled(img, RADIO_TARJETA, SUPERFICIE);
+                            painter.rect_filled(
+                                img,
+                                RADIO_TARJETA,
+                                con_alfa(SUPERFICIE_2, (22.0 + 34.0 * pulso) as u8),
+                            );
+                            if p.is_video {
+                                pintar_icono(
+                                    &painter,
+                                    img.center(),
+                                    28.0,
+                                    Icono::Abrir,
+                                    APAGADO,
+                                    1.8,
+                                );
+                            }
+                            ui.ctx().request_repaint_after(Duration::from_millis(120));
+                        }
+                    }
+
+                    // Corazón sobre la imagen cuando ya es favorita.
+                    if is_fav {
+                        let hc = Pos2::new(img.right() - 20.0, img.top() + 20.0);
+                        painter.circle_filled(hc, 15.0, Color32::from_black_alpha(140));
+                        pintar_corazon(&painter, hc, 16.0, true, accent, accent, 1.7);
+                    }
+
+                    // Título debajo de la imagen, sobre el lienzo.
+                    let maxc = ((cell_w - 6.0) / 7.6).clamp(12.0, 32.0) as usize;
+                    let (l1, l2) = dos_lineas(titulo_post(p), maxc);
+                    let tx = card.left() + 2.0;
+                    let ty = img.bottom() + 8.0;
+                    painter.text(
+                        Pos2::new(tx, ty),
+                        Align2::LEFT_TOP,
+                        &l1,
+                        FontId::proportional(13.5),
+                        TEXTO,
+                    );
+                    if !l2.is_empty() {
+                        painter.text(
+                            Pos2::new(tx, ty + 17.0),
+                            Align2::LEFT_TOP,
+                            &l2,
+                            FontId::proportional(13.5),
+                            TEXTO,
+                        );
+                    }
+
+                    // Fila de datos: fuente/score a la izquierda, corazón y
+                    // «···» a la derecha.
+                    let meta_y = card.bottom() - 17.0;
+                    let meta = if p.fuente == Source::EHentai {
+                        format!("#{}", p.id)
+                    } else {
+                        format!("{} · {} pts", p.fuente.label(), p.score)
+                    };
+                    let max_meta = ((cell_w - 76.0) / 5.8).clamp(7.0, 28.0) as usize;
+                    let meta = if meta.chars().count() > max_meta {
+                        let mut s: String = meta.chars().take(max_meta.saturating_sub(1)).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        meta
+                    };
+                    painter.text(
+                        Pos2::new(tx, meta_y),
+                        Align2::LEFT_CENTER,
+                        &meta,
+                        FontId::proportional(11.5),
+                        APAGADO,
+                    );
+                    let fav_c = Pos2::new(card.right() - 52.0, meta_y);
+                    let mas_c = Pos2::new(card.right() - 18.0, meta_y);
+                    pintar_corazon(&painter, fav_c, 18.0, is_fav, APAGADO, accent, 1.7);
+                    pintar_icono(&painter, mas_c, 18.0, Icono::Mas, APAGADO, 1.7);
+
+                    let resp_card = ui.interact(
+                        card,
+                        Id::unique(("fh_card", p.fuente.label(), p.id)),
+                        Sense::click(),
+                    );
+                    let resp_fav = ui.interact(
+                        Rect::from_center_size(fav_c, Vec2::splat(38.0)),
+                        Id::unique(("fh_card_fav", p.fuente.label(), p.id)),
+                        Sense::click(),
+                    );
+                    let resp_mas = ui.interact(
+                        Rect::from_center_size(mas_c, Vec2::splat(38.0)),
+                        Id::unique(("fh_card_mas", p.fuente.label(), p.id)),
+                        Sense::click(),
+                    );
+
+                    // Toque largo (650 ms sin mover el dedo): hoja de opciones.
+                    if let (Some(t0), Some(origen), Some(pos)) = (presion, presion_pos, pos_dedo)
+                        && !pulso_hecho
+                        && !pulso_local
+                        && t0.elapsed() >= Duration::from_millis(650)
+                        && (pos - origen).length() < 22.0
+                        && dedo_abajo
+                        && card.contains(pos)
+                    {
+                        pulso_local = true;
+                        hoja_local = Some(idx);
+                    }
+                    if resp_mas.clicked() {
+                        hoja_local = Some(idx);
+                    } else if resp_fav.clicked() {
+                        fav_idx = Some(idx);
+                    } else if resp_card.clicked() && !pulso_local && !pulso_hecho {
+                        abrir.get_or_insert((p.fuente, p.id));
+                    }
+                }
+
                 // Paginación de la búsqueda (no del feed ni favoritas).
                 if modo == Modo::Buscar {
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if self.page > 0
-                            && ui
-                                .add_sized(Vec2::new(120.0, 44.0), super::btn("‹ anterior"))
-                                .clicked()
-                        {
-                            self.user_search(self.page - 1);
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if self.page > 0 {
+                            let b = ui.add_sized(
+                                Vec2::new(128.0, 44.0),
+                                boton_p("‹ Anterior", EstiloBoton::Secundario, accent),
+                            );
+                            if b.clicked() {
+                                self.user_search(self.page - 1);
+                            }
                         }
-                        if (self.store.perfil.fuente != Source::EHentai || self.eh_hay_mas)
-                            && ui
-                                .add_sized(
-                                    Vec2::new(ui.available_width(), 44.0),
-                                    super::btn("más resultados ›"),
-                                )
-                                .clicked()
-                        {
-                            self.user_search(self.page + 1);
+                        if self.store.perfil.fuente != Source::EHentai || self.eh_hay_mas {
+                            let w = ui.available_width();
+                            let b = ui.add_sized(
+                                Vec2::new(w, 44.0),
+                                boton_p("Más resultados ›", EstiloBoton::Suave, accent),
+                            );
+                            if b.clicked() {
+                                self.user_search(self.page + 1);
+                            }
                         }
                     });
+                    if self.busy {
+                        ui.add_space(10.0);
+                        ui.vertical_centered(|ui| {
+                            ui.add(egui::Spinner::new().size(22.0).color(accent));
+                        });
+                    }
                 }
+                // Hueco para que la última fila pueda subir por encima del dock.
+                ui.add_space(DOCK_H + DOCK_MARGEN + 26.0);
             });
 
+        if pulso_local {
+            self.movil.pulso_hecho = true;
+        }
+        if let Some(i) = hoja_local {
+            self.movil.hoja = Some(i);
+        }
+        if let Some(i) = fav_idx {
+            self.toggle_fav(i);
+        }
         if abrio {
             return;
         }
@@ -842,106 +1469,108 @@ impl FemApp {
         let mut olvidar: Option<crate::data::Progreso> = None;
 
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("⏵  seguir leyendo")
-                    .size(13.0)
-                    .strong()
-                    .color(Color32::from_rgb(196, 192, 212)),
-            );
-        });
-        ui.add_space(5.0);
+        ui.label(
+            RichText::new("Seguir leyendo")
+                .size(18.0)
+                .strong()
+                .color(TEXTO),
+        );
+        ui.add_space(8.0);
         egui::ScrollArea::horizontal()
             .id_salt("fh_seguir")
+            .auto_shrink([false, true])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     for l in &lecturas {
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(118.0, 178.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(138.0, 206.0), Sense::click());
                         let p = ui.painter().with_clip_rect(rect);
-                        p.rect_filled(rect, 13.0, Color32::from_rgb(27, 26, 36));
+                        p.rect_filled(rect, RADIO_TARJETA, SUPERFICIE);
                         let img = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 112.0));
+                        let cr = egui::CornerRadius {
+                            nw: 22,
+                            ne: 22,
+                            sw: 0,
+                            se: 0,
+                        };
                         match self.thumbs.get(&(l.fuente, l.id)) {
-                            Some(t) => {
-                                p.image(
-                                    t.handle.id(),
-                                    img,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
+                            Some(t) if t.w > 0 && t.h > 0 => {
+                                let uv = uv_recorte(t.w, t.h, img.height() / img.width());
+                                egui::Image::new(&t.handle)
+                                    .corner_radius(cr)
+                                    .uv(uv)
+                                    .fit_to_exact_size(img.size())
+                                    .paint_at(ui, img);
                             }
-                            None => {
+                            _ => {
                                 let t = ui.ctx().input(|i| i.time) as f32;
                                 let pulso = 0.5 + 0.5 * (t * 2.2).sin();
+                                p.rect_filled(img, cr, SUPERFICIE_2);
                                 p.rect_filled(
                                     img,
-                                    0.0,
-                                    Color32::from_rgb(33, 31, 44)
-                                        .gamma_multiply(0.35 + 0.5 * pulso),
+                                    cr,
+                                    con_alfa(SUPERFICIE_2, (26.0 + 30.0 * pulso) as u8),
                                 );
                             }
                         }
-                        // Velo para que el texto no se pelee con la imagen.
-                        p.rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(rect.left(), rect.top() + 92.0),
-                                Pos2::new(rect.right(), rect.top() + 112.0),
-                            ),
-                            0.0,
-                            Color32::from_black_alpha(110),
-                        );
-                        let (l1, l2) = dos_lineas(&l.titulo, 19);
-                        let color = Color32::from_rgb(232, 229, 242);
+                        let (l1, l2) = dos_lineas(&l.titulo, 20);
+                        let color = TEXTO;
                         p.text(
-                            Pos2::new(rect.left() + 8.0, rect.top() + 118.0),
+                            Pos2::new(rect.left() + 10.0, img.bottom() + 8.0),
                             Align2::LEFT_TOP,
                             &l1,
-                            FontId::proportional(11.5),
+                            FontId::proportional(12.5),
                             color,
                         );
-                        p.text(
-                            Pos2::new(rect.left() + 8.0, rect.top() + 132.0),
-                            Align2::LEFT_TOP,
-                            &l2,
-                            FontId::proportional(11.5),
-                            color,
-                        );
+                        if !l2.is_empty() {
+                            p.text(
+                                Pos2::new(rect.left() + 10.0, img.bottom() + 23.0),
+                                Align2::LEFT_TOP,
+                                &l2,
+                                FontId::proportional(12.5),
+                                color,
+                            );
+                        }
                         // Progreso y página.
                         let total = l.total.unwrap_or(0).max(l.pagina + 1);
                         let frac = ((l.pagina + 1) as f32 / total as f32).clamp(0.0, 1.0);
                         let linea = Rect::from_min_size(
-                            Pos2::new(rect.left() + 8.0, rect.bottom() - 22.0),
-                            Vec2::new(rect.width() - 16.0, 3.0),
+                            Pos2::new(rect.left() + 10.0, rect.bottom() - 29.0),
+                            Vec2::new(rect.width() - 20.0, 3.5),
                         );
-                        p.rect_filled(linea, 2.0, Color32::from_rgb(52, 50, 66));
+                        p.rect_filled(linea, 2.0, LINEA);
                         p.rect_filled(
-                            Rect::from_min_size(linea.min, Vec2::new(linea.width() * frac, 3.0)),
+                            Rect::from_min_size(
+                                linea.min,
+                                Vec2::new((linea.width() * frac).max(3.0), 3.5),
+                            ),
                             2.0,
                             accent,
                         );
                         p.text(
-                            Pos2::new(rect.left() + 8.0, rect.bottom() - 15.0),
-                            Align2::LEFT_TOP,
-                            format!("pág {}/{}", l.pagina + 1, total),
-                            FontId::proportional(10.5),
-                            Color32::from_rgb(158, 154, 176),
+                            Pos2::new(rect.left() + 10.0, rect.bottom() - 19.0),
+                            Align2::LEFT_CENTER,
+                            format!("pág {} / {}", l.pagina + 1, total),
+                            FontId::proportional(11.0),
+                            APAGADO,
                         );
 
                         // × para quitarla del carrusel.
-                        let x = Rect::from_min_size(
-                            Pos2::new(rect.right() - 30.0, rect.top() + 2.0),
-                            Vec2::splat(28.0),
+                        let x = Rect::from_center_size(
+                            Pos2::new(rect.right() - 20.0, rect.top() + 20.0),
+                            Vec2::splat(30.0),
                         );
                         let bx = ui.interact(x, Id::unique(("fh_seguir_x", l.id)), Sense::click());
-                        p.circle_filled(x.center(), 12.0, Color32::from_black_alpha(120));
-                        p.text(
+                        p.circle_filled(x.center(), 13.0, Color32::from_black_alpha(150));
+                        pintar_icono(
+                            &p,
                             x.center(),
-                            Align2::CENTER_CENTER,
-                            "×",
-                            FontId::proportional(15.0),
-                            Color32::from_rgb(228, 224, 238),
+                            13.0,
+                            Icono::Cerrar,
+                            Color32::from_rgb(238, 235, 248),
+                            1.6,
                         );
                         if bx.clicked() {
                             olvidar = Some(l.clone());
@@ -951,7 +1580,7 @@ impl FemApp {
                     }
                 });
             });
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
         if let Some(l) = olvidar {
             self.store.olvidar_lectura(l.fuente, l.id);
@@ -1034,45 +1663,22 @@ impl FemApp {
 
     fn movil_buscar(&mut self, ui: &mut egui::Ui) {
         let accent = self.accent;
-        // Historial reciente como chips.
-        if !self.store.historial.is_empty() {
-            ui.add_space(6.0);
-            ui.label(RichText::new("recientes").size(13.0).weak());
-            let historial = self.store.historial.clone();
-            egui::ScrollArea::horizontal()
-                .id_salt("historial")
-                .auto_shrink([false, true])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for h in historial.iter().take(12) {
-                            if chip(ui, h, false, accent).clicked() {
-                                self.tags = h.clone();
-                                self.user_search(0);
-                            }
-                        }
-                    });
-                });
-        }
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            if chip(ui, "filtros", self.movil.filtros, accent).clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if chip(ui, "Filtros", self.movil.filtros, accent).clicked() {
                 self.movil.filtros = !self.movil.filtros;
             }
-            ui.add_space(2.0);
             ui.label(
                 RichText::new(format!("pág {}", self.page + 1))
                     .size(14.0)
                     .strong()
                     .color(accent),
             );
-            let edit = ui.add_sized(
-                Vec2::new(58.0, 36.0),
-                egui::TextEdit::singleline(&mut self.page_jump)
-                    .hint_text("ir a…")
-                    .font(FontId::proportional(14.0))
-                    .char_limit(4),
-            );
+            let w_rest = ui.available_width();
+            let ir_w = 44.0;
+            let campo_w = (w_rest - ir_w - 8.0).clamp(56.0, 110.0);
+            let edit = campo_pildora(ui, &mut self.page_jump, "ir a…", campo_w, 38.0, 13.5);
             if edit.changed() {
                 let digitos: String = self
                     .page_jump
@@ -1086,48 +1692,149 @@ impl FemApp {
             }
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let ir = ui
-                .add_sized(Vec2::new(44.0, 40.0), super::btn("ir"))
+                .add_sized(
+                    Vec2::new(ir_w, 38.0),
+                    egui::Button::new(RichText::new("ir").size(13.5).strong().color(accent))
+                        .fill(con_alfa(accent, 36))
+                        .stroke(Stroke::new(1.0, con_alfa(accent, 110)))
+                        .corner_radius(999.0),
+                )
                 .clicked();
             if enter || ir {
                 self.ir_a_pagina_escrita();
             }
             if self.busy {
-                ui.add(egui::Spinner::new().size(16.0));
+                ui.add(egui::Spinner::new().size(16.0).color(accent));
             }
         });
-        if self.movil.filtros {
-            self.movil_filtros(ui);
+        // Historial reciente como chips deslizables.
+        if !self.store.historial.is_empty() {
+            ui.add_space(8.0);
+            let historial = self.store.historial.clone();
+            egui::ScrollArea::horizontal()
+                .id_salt("historial")
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new("Recientes").size(12.5).color(APAGADO));
+                        for h in historial.iter().take(12) {
+                            if chip(ui, h, false, accent).clicked() {
+                                self.tags = h.clone();
+                                self.user_search(0);
+                            }
+                        }
+                    });
+                });
         }
-        ui.separator();
+        ui.add_space(10.0);
         self.movil_grid(ui, Modo::Buscar);
     }
 
-    fn movil_filtros(&mut self, ui: &mut egui::Ui) {
+    /// Hoja inferior «Filtrar por» (contenido y orden), con selección
+    /// inmediata y botones píldora abajo.
+    fn movil_filtros_hoja(&mut self, ctx: &egui::Context) {
         let accent = self.accent;
-        egui::Frame::new()
-            .fill(card_bg())
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .corner_radius(14.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new("contenido").size(13.0).weak());
-                ui.horizontal_wrapped(|ui| {
-                    for r in Rating::ALL {
-                        if chip(ui, r.label(), self.store.perfil.contenido == r, accent).clicked() {
-                            self.store.perfil.contenido = r;
-                            self.store.save_perfil();
+        let pantalla = ctx.content_rect();
+        let mut cerrar = false;
+        let fondo = egui::Area::new(Id::unique("fh_filtros_fondo"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pantalla.left_top())
+            .constrain(false)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(160));
+                resp.clicked()
+            });
+        let ancho = (pantalla.width() - 36.0).max(240.0);
+        let win = egui::Window::new("filtros")
+            .id(Id::unique("fh_filtros_hoja"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .resizable(false)
+            .collapsible(false)
+            .title_bar(false)
+            .movable(false)
+            .frame(marco_inferior(false))
+            .show(ctx, |ui| {
+                ui.set_width(ancho);
+                asa(ui);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Filtrar por")
+                            .size(22.0)
+                            .strong()
+                            .color(TEXTO),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        if boton_icono_redondo(
+                            ui,
+                            r,
+                            Id::unique("fh_filtros_x"),
+                            Icono::Cerrar,
+                            SUPERFICIE_2,
+                            Stroke::new(1.0, LINEA),
+                            TEXTO,
+                        ) {
+                            cerrar = true;
                         }
-                    }
+                    });
                 });
-                ui.label(RichText::new("orden").size(13.0).weak());
-                ui.horizontal_wrapped(|ui| {
-                    for o in Sort::ALL {
-                        if chip(ui, o.label(), self.store.perfil.orden == o, accent).clicked() {
-                            self.store.perfil.orden = o;
-                            self.store.save_perfil();
-                        }
+                ui.add_space(2.0);
+                ui.label(RichText::new("Contenido").size(13.0).color(APAGADO));
+                for r in Rating::ALL {
+                    if fila_radio(ui, r.label(), self.store.perfil.contenido == r, accent).clicked()
+                    {
+                        self.store.perfil.contenido = r;
+                        self.store.save_perfil();
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Orden").size(13.0).color(APAGADO));
+                for o in Sort::ALL {
+                    if fila_radio(ui, o.label(), self.store.perfil.orden == o, accent).clicked() {
+                        self.store.perfil.orden = o;
+                        self.store.save_perfil();
+                    }
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let w = (ui.available_width() - 10.0) / 2.0;
+                    if ui
+                        .add_sized(
+                            Vec2::new(w, 46.0),
+                            boton_p("Restablecer", EstiloBoton::Secundario, accent),
+                        )
+                        .clicked()
+                    {
+                        self.store.perfil.contenido = Rating::Todo;
+                        self.store.perfil.orden = Sort::Reciente;
+                        self.store.save_perfil();
+                    }
+                    if ui
+                        .add_sized(
+                            Vec2::new(w, 46.0),
+                            boton_p("Listo", EstiloBoton::Primario, accent),
+                        )
+                        .clicked()
+                    {
+                        cerrar = true;
                     }
                 });
             });
+        let caja = win.map(|w| w.response.rect);
+        let fuera = caja
+            .is_none_or(|r| ctx.input(|i| i.pointer.interact_pos().is_none_or(|p| !r.contains(p))));
+        if fondo.inner && fuera {
+            cerrar = true;
+        }
+        if cerrar {
+            self.movil.filtros = false;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1135,20 +1842,31 @@ impl FemApp {
     // ------------------------------------------------------------------
 
     fn movil_favoritas(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("tus favoritas").size(20.0).strong());
+            ui.label(
+                RichText::new("Tus favoritas")
+                    .size(22.0)
+                    .strong()
+                    .color(TEXTO),
+            );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_sized(Vec2::new(110.0, 40.0), super::btn("refrescar"))
-                    .clicked()
-                {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                if boton_icono_redondo(
+                    ui,
+                    r,
+                    Id::unique("fh_fav_refresh"),
+                    Icono::Recargar,
+                    SUPERFICIE,
+                    Stroke::new(1.0, LINEA),
+                    TEXTO,
+                ) {
                     self.rebuild_fav_posts();
                     self.ensure_fav_thumbs();
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         self.movil_grid(ui, Modo::Favoritas);
     }
 
@@ -1163,105 +1881,112 @@ impl FemApp {
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 self.cabecera_perfil(ui, accent);
 
-                tarjeta_ajustes(ui, "lectura", accent, |ui| {
-                    let r = fila_ajuste(
-                        ui,
-                        "👁  Modo del visor",
-                        self.store.perfil.lectura.label(),
-                        accent,
-                        true,
-                        true,
-                    );
-                    if r.clicked() {
-                        self.movil.ajuste = Some(Ajuste::Lectura);
-                    }
-                });
+                titulo_seccion(ui, "Ajustes");
+                egui::Frame::new()
+                    .fill(SUPERFICIE)
+                    .corner_radius(20.0)
+                    .inner_margin(egui::Margin::symmetric(16, 2))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        if fila_limpia(
+                            ui,
+                            "Modo del visor",
+                            self.store.perfil.lectura.label(),
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.movil.ajuste = Some(Ajuste::Lectura);
+                        }
+                        let contenido = self.store.perfil.contenido.label();
+                        let contenido = match contenido {
+                            "todo" => "Todo",
+                            otra => otra,
+                        };
+                        if fila_limpia(ui, "Contenido", contenido, true, false).clicked() {
+                            self.movil.ajuste = Some(Ajuste::Contenido);
+                        }
+                        if fila_limpia(
+                            ui,
+                            "Fuente por defecto",
+                            self.store.perfil.fuente.label(),
+                            true,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.movil.ajuste = Some(Ajuste::Fuente);
+                        }
+                    });
 
-                tarjeta_ajustes(ui, "contenido", accent, |ui| {
-                    if fila_ajuste(
-                        ui,
-                        "🔞  Contenido",
-                        self.store.perfil.contenido.label(),
-                        accent,
-                        true,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.movil.ajuste = Some(Ajuste::Contenido);
-                    }
-                    if fila_ajuste(
-                        ui,
-                        "🌐  Fuente por defecto",
-                        self.store.perfil.fuente.label(),
-                        accent,
-                        true,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.movil.ajuste = Some(Ajuste::Fuente);
-                    }
-                });
-
-                tarjeta_ajustes(ui, "cuenta", accent, |ui| {
-                    let nick = self.store.perfil.nickname.trim().to_string();
-                    if fila_ajuste(
-                        ui,
-                        "🌸  Nombre",
-                        if nick.is_empty() { "sin nombre" } else { &nick },
-                        accent,
-                        true,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.movil.ajuste = Some(Ajuste::Nombre);
-                    }
-                });
+                titulo_seccion(ui, "Cuenta");
+                let nick = self.store.perfil.nickname.trim().to_string();
+                let nick_val = if nick.is_empty() {
+                    "sin nombre".to_string()
+                } else {
+                    nick
+                };
+                egui::Frame::new()
+                    .fill(SUPERFICIE)
+                    .corner_radius(20.0)
+                    .inner_margin(egui::Margin::symmetric(16, 2))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        if fila_limpia(ui, "Nombre", &nick_val, true, true).clicked() {
+                            self.movil.ajuste = Some(Ajuste::Nombre);
+                        }
+                    });
 
                 // Apariencia: acento y fondo, al instante.
                 let mut acento_nuevo: Option<String> = None;
                 let mut fondo_nuevo: Option<String> = None;
-                tarjeta_ajustes(ui, "apariencia", accent, |ui| {
-                    ui.add_space(9.0);
-                    ui.label(RichText::new("color de acento").size(11.5).weak());
-                    ui.add_space(7.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for (hex, nombre) in ACENTOS {
-                            let col = super::parse_hex(hex);
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                            ui.painter().circle_filled(rect.center(), 14.0, col);
-                            if self.store.perfil.acento.eq_ignore_ascii_case(hex) {
-                                ui.painter().circle_stroke(
-                                    rect.center(),
-                                    17.0,
-                                    Stroke::new(2.5, Color32::WHITE),
-                                );
+                titulo_seccion(ui, "Apariencia");
+                egui::Frame::new()
+                    .fill(SUPERFICIE)
+                    .corner_radius(20.0)
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new("Color de acento").size(13.0).color(APAGADO));
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for (hex, nombre) in ACENTOS {
+                                let col = super::parse_hex(hex);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                                let seleccionado =
+                                    self.store.perfil.acento.eq_ignore_ascii_case(hex);
+                                let p = ui.painter();
+                                p.circle_filled(rect.center(), 14.0, col);
+                                if seleccionado {
+                                    p.circle_stroke(rect.center(), 18.0, Stroke::new(2.2, TEXTO));
+                                }
+                                let resp = resp.on_hover_text(nombre);
+                                if resp.clicked() {
+                                    acento_nuevo = Some(hex.to_string());
+                                }
                             }
-                            let resp = resp.on_hover_text(nombre);
-                            if resp.clicked() {
-                                acento_nuevo = Some(hex.to_string());
+                        });
+                        ui.add_space(14.0);
+                        ui.label(RichText::new("Fondo").size(13.0).color(APAGADO));
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            for (id, nombre) in FONDOS {
+                                if chip(ui, nombre, self.store.perfil.fondo == id, accent).clicked()
+                                {
+                                    fondo_nuevo = Some(id.to_string());
+                                }
                             }
-                        }
+                        });
                     });
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("fondo").size(11.5).weak());
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (id, nombre) in FONDOS {
-                            if chip(ui, nombre, self.store.perfil.fondo == id, accent).clicked() {
-                                fondo_nuevo = Some(id.to_string());
-                            }
-                        }
-                    });
-                    ui.add_space(10.0);
-                });
                 if acento_nuevo.is_some() || fondo_nuevo.is_some() {
                     if let Some(h) = acento_nuevo {
                         self.store.perfil.acento = h;
@@ -1280,42 +2005,69 @@ impl FemApp {
 
                 self.tarjeta_feed(ui, accent);
 
-                tarjeta_ajustes(ui, "estadísticas", accent, |ui| {
-                    ui.add_space(10.0);
-                    let st = self.store.perfil.stats.clone();
-                    let favs = self.store.favoritas.len();
-                    ui.horizontal(|ui| {
-                        super::pill_movil(ui, "vistas", st.vistas.to_string(), accent);
-                        super::pill_movil(ui, "búsquedas", st.busquedas.to_string(), accent);
+                titulo_seccion(ui, "Estadísticas");
+                egui::Frame::new()
+                    .fill(SUPERFICIE)
+                    .corner_radius(20.0)
+                    .inner_margin(egui::Margin::symmetric(10, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let st = self.store.perfil.stats.clone();
+                        let favs = self.store.favoritas.len() as u64;
+                        let datos = [
+                            ("vistas", st.vistas),
+                            ("búsquedas", st.busquedas),
+                            ("guardadas", st.guardadas),
+                            ("favoritas", favs),
+                        ];
+                        let w = ui.available_width() / 4.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            for (label, valor) in datos {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(w, 46.0),
+                                    egui::Layout::top_down(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(valor.to_string())
+                                                .size(20.0)
+                                                .strong()
+                                                .color(accent),
+                                        );
+                                        ui.label(RichText::new(label).size(11.5).color(APAGADO));
+                                    },
+                                );
+                            }
+                        });
                     });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        super::pill_movil(ui, "guardadas", st.guardadas.to_string(), accent);
-                        super::pill_movil(ui, "favoritas", favs.to_string(), accent);
-                    });
-                    ui.add_space(10.0);
-                });
 
                 if self.movil.cache_bytes.is_none() {
                     self.movil.cache_bytes = Some(crate::jobs::cache_bytes());
                 }
                 let cache = self.movil.cache_bytes.unwrap_or(0);
                 let mut vaciar = false;
-                tarjeta_ajustes(ui, "datos", accent, |ui| {
-                    ui.add_space(8.0);
-                    let valor = format!("{:.0} MB", cache as f64 / (1024.0 * 1024.0));
-                    fila_ajuste(ui, "📦  Caché de miniaturas", &valor, accent, false, false);
-                    if ui
-                        .add_sized(
-                            Vec2::new(ui.available_width(), 44.0),
-                            super::btn("vaciar caché"),
-                        )
-                        .clicked()
-                    {
-                        vaciar = true;
-                    }
-                    ui.add_space(9.0);
-                });
+                titulo_seccion(ui, "Datos");
+                egui::Frame::new()
+                    .fill(SUPERFICIE)
+                    .corner_radius(20.0)
+                    .inner_margin(egui::Margin::symmetric(16, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        let valor = format!("{:.0} MB", cache as f64 / (1024.0 * 1024.0));
+                        fila_limpia(ui, "Caché de miniaturas", &valor, false, true);
+                        ui.add_space(4.0);
+                        if ui
+                            .add_sized(
+                                Vec2::new(ui.available_width(), 44.0),
+                                boton_p("Vaciar caché", EstiloBoton::Secundario, accent),
+                            )
+                            .clicked()
+                        {
+                            vaciar = true;
+                        }
+                        ui.add_space(8.0);
+                    });
                 if vaciar {
                     let liberado = crate::jobs::vaciar_cache();
                     self.movil.cache_bytes = Some(0);
@@ -1325,117 +2077,100 @@ impl FemApp {
                     );
                 }
 
-                tarjeta_ajustes(ui, "acerca de", accent, |ui| {
-                    fila_ajuste(
-                        ui,
-                        "FemHeaven",
-                        env!("CARGO_PKG_VERSION"),
-                        accent,
-                        false,
-                        true,
-                    );
-                });
+                titulo_seccion(ui, "Acerca de");
+                egui::Frame::new()
+                    .fill(SUPERFICIE)
+                    .corner_radius(20.0)
+                    .inner_margin(egui::Margin::symmetric(16, 2))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        fila_limpia(ui, "FemHeaven", env!("CARGO_PKG_VERSION"), false, true);
+                    });
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!("datos: {}", self.store.dir.display()))
                         .size(10.5)
-                        .weak(),
+                        .color(APAGADO),
                 );
-                ui.add_space(24.0);
+                ui.add_space(DOCK_H + DOCK_MARGEN + 28.0);
             });
 
         // Hoja modal de un ajuste (se pinta sobre todo lo demás).
         self.movil_ajuste(ui);
     }
 
-    /// Cabecera del perfil, como la de una app Android: avatar, nombre y
-    /// un resumen de la actividad.
-    fn cabecera_perfil(&self, ui: &mut egui::Ui, accent: Color32) {
+    /// Cabecera del perfil al estilo de las capturas: avatar circular
+    /// grande, nombre protagonista, texto secundario gris y botón píldora.
+    fn cabecera_perfil(&mut self, ui: &mut egui::Ui, accent: Color32) {
         let favs = self.store.favoritas.len();
         let vistas = self.store.perfil.stats.vistas;
-        egui::Frame::new()
-            .fill(card_bg())
-            .corner_radius(20.0)
-            .inner_margin(egui::Margin::symmetric(14, 14))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, 20.0, Color32::from_rgb(40, 37, 54));
-                    ui.painter().rect_stroke(
-                        rect,
-                        20.0,
-                        Stroke::new(2.0, accent),
-                        egui::StrokeKind::Outside,
-                    );
-                    if let Some(t) = &self.avatar {
-                        let inner = rect.shrink(4.0);
-                        ui.painter().image(
-                            t.handle.id(),
-                            inner,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    } else {
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            "🌸",
-                            FontId::proportional(30.0),
-                            Color32::from_rgb(150, 148, 170),
-                        );
-                    }
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        let nick = self.store.perfil.nickname.trim().to_string();
-                        let nick = if nick.is_empty() {
-                            "Tu rincón".to_string()
-                        } else {
-                            nick
-                        };
-                        ui.label(RichText::new(nick).size(20.0).strong());
-                        ui.label(
-                            RichText::new("tu rincón de luz")
-                                .size(12.0)
-                                .color(Color32::from_rgb(160, 158, 178)),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("{favs} favoritas · {vistas} vistas"))
-                                .size(11.5)
-                                .color(accent),
-                        );
-                    });
-                });
-            });
+        let nick = self.store.perfil.nickname.trim().to_string();
+        let nick = if nick.is_empty() {
+            "Tu rincón".to_string()
+        } else {
+            nick
+        };
+        ui.vertical_centered(|ui| {
+            ui.add_space(6.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(92.0), Sense::hover());
+            let p = ui.painter();
+            p.circle_filled(rect.center(), 43.0, SUPERFICIE_2);
+            p.circle_stroke(rect.center(), 45.0, Stroke::new(2.0, accent));
+            if let Some(t) = &self.avatar {
+                egui::Image::new(&t.handle)
+                    .corner_radius(43.0)
+                    .fit_to_exact_size(Vec2::splat(86.0))
+                    .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(86.0)));
+            } else {
+                pintar_icono(p, rect.center(), 42.0, Icono::Usuario, APAGADO, 1.8);
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new(nick).size(23.0).strong().color(TEXTO));
+            ui.add_space(2.0);
+            ui.label(RichText::new("tu rincón de luz").size(13.0).color(APAGADO));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("{favs} favoritas  ·  {vistas} vistas"))
+                    .size(12.5)
+                    .color(accent),
+            );
+            ui.add_space(10.0);
+            let w = ui.available_width();
+            if ui
+                .add_sized(
+                    Vec2::new((w - 120.0).max(120.0), 42.0),
+                    boton_p("Editar nombre", EstiloBoton::Suave, accent),
+                )
+                .clicked()
+            {
+                self.movil.ajuste = Some(Ajuste::Nombre);
+            }
+            ui.add_space(4.0);
+        });
     }
 
     /// Tarjeta de «Tu feed»: gustos y artistas con su alta rápida.
     fn tarjeta_feed(&mut self, ui: &mut egui::Ui, accent: Color32) {
-        ui.add_space(14.0);
-        ui.label(
-            RichText::new("TU FEED")
-                .size(11.0)
-                .strong()
-                .color(accent.gamma_multiply(0.9)),
-        );
-        ui.add_space(5.0);
+        titulo_seccion(ui, "Tu feed");
         egui::Frame::new()
-            .fill(card_bg())
-            .corner_radius(16.0)
-            .inner_margin(egui::Margin::symmetric(12, 12))
+            .fill(SUPERFICIE)
+            .corner_radius(20.0)
+            .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 ui.label(
-                    RichText::new("gustos y artistas que mezclan el Feed")
-                        .size(11.5)
-                        .weak(),
+                    RichText::new("Gustos y artistas que mezclan el Feed")
+                        .size(12.5)
+                        .color(APAGADO),
                 );
-                ui.add_space(6.0);
                 let gustos = self.store.perfil.gustos.clone();
                 let artistas = self.store.perfil.artistas.clone();
                 let mut quitar_g: Option<usize> = None;
                 let mut quitar_a: Option<usize> = None;
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                     for (i, t) in gustos.iter().enumerate() {
                         if chip(ui, &format!("{t}  ×"), true, accent).clicked() {
                             quitar_g = Some(i);
@@ -1455,16 +2190,25 @@ impl FemApp {
                     self.store.perfil.artistas.remove(i);
                     self.feed_edited();
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let edit = ui.add_sized(
-                        Vec2::new(ui.available_width() - 92.0, 44.0),
-                        egui::TextEdit::singleline(&mut self.movil.nuevo_tag)
-                            .hint_text("tag o artista…"),
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let w_add = 92.0;
+                    let campo_w = (ui.available_width() - w_add - 8.0).max(80.0);
+                    let edit = campo_pildora(
+                        ui,
+                        &mut self.movil.nuevo_tag,
+                        "tag o artista…",
+                        campo_w,
+                        44.0,
+                        14.5,
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if ui
-                        .add_sized(Vec2::new(84.0, 44.0), super::btn("+ añadir"))
+                        .add_sized(
+                            Vec2::new(w_add, 44.0),
+                            boton_p("Añadir", EstiloBoton::Suave, accent),
+                        )
                         .clicked()
                         || enter
                     {
@@ -1480,7 +2224,7 @@ impl FemApp {
     }
 
     /// Hoja modal de un ajuste: fondo oscurecido (tocar fuera cierra),
-    /// título, opciones con ✓ y botón «listo».
+    /// título grande, opciones con círculo de selección y botón píldora.
     fn movil_ajuste(&mut self, ui: &mut egui::Ui) {
         let Some(ajuste) = self.movil.ajuste else {
             return;
@@ -1492,13 +2236,13 @@ impl FemApp {
 
         // Fondo: consume el toque fuera de la hoja.
         let fondo = egui::Area::new(egui::Id::unique("fh_ajuste_fondo"))
-            .order(egui::Order::Middle)
+            .order(egui::Order::Foreground)
             .fixed_pos(pantalla.left_top())
             .constrain(false)
             .show(&ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(pantalla.size(), egui::Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
                 ui.painter()
-                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(160));
                 resp.clicked()
             });
 
@@ -1522,11 +2266,16 @@ impl FemApp {
         let mut nombre_cambiado = false;
         // Con el teclado abierto, la hoja sube arriba para no quedar
         // tapada por él.
-        let ancla = if ctx.egui_wants_keyboard_input() {
-            (Align2::CENTER_TOP, Vec2::new(0.0, 20.0))
+        let teclado = ctx.egui_wants_keyboard_input();
+        let ancla = if teclado {
+            (
+                Align2::CENTER_TOP,
+                Vec2::new(0.0, self.movil.safe_top + 10.0),
+            )
         } else {
-            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+            (Align2::CENTER_BOTTOM, Vec2::ZERO)
         };
+        let ancho = (pantalla.width() - 36.0).max(240.0);
         let win = egui::Window::new("ajuste")
             .id(egui::Id::unique("fh_ajuste"))
             .anchor(ancla.0, ancla.1)
@@ -1534,71 +2283,77 @@ impl FemApp {
             .resizable(false)
             .collapsible(false)
             .title_bar(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(30, 29, 41))
-                    .corner_radius(20.0)
-                    .inner_margin(egui::Margin::same(14)),
-            )
+            .movable(false)
+            .frame(marco_inferior(!teclado))
             .show(&ctx, |ui| {
-                ui.set_width((pantalla.width() - 28.0).clamp(280.0, 460.0));
+                ui.set_width(ancho);
+                asa(ui);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(ajuste.titulo()).size(17.0).strong());
+                    ui.label(
+                        RichText::new(ajuste.titulo())
+                            .size(22.0)
+                            .strong()
+                            .color(TEXTO),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let x = ui.add(
-                            egui::Button::new(RichText::new("×").size(22.0))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                        );
-                        if x.clicked() {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        if boton_icono_redondo(
+                            ui,
+                            r,
+                            egui::Id::unique("fh_ajuste_x"),
+                            Icono::Cerrar,
+                            SUPERFICIE_2,
+                            Stroke::new(1.0, LINEA),
+                            TEXTO,
+                        ) {
                             cerrar = true;
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 if ajuste == Ajuste::Nombre {
                     let antes = self.store.perfil.nickname.clone();
-                    ui.add_sized(
-                        Vec2::new(ui.available_width(), 46.0),
-                        egui::TextEdit::singleline(&mut self.store.perfil.nickname)
-                            .hint_text("¿cómo te llamas?"),
+                    let campo_w = ui.available_width() + 2.0;
+                    let edit = campo_pildora(
+                        ui,
+                        &mut self.store.perfil.nickname,
+                        "¿Cómo te llamas?",
+                        campo_w,
+                        48.0,
+                        16.0,
                     );
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        cerrar = true;
+                    }
                     if self.store.perfil.nickname != antes {
                         nombre_cambiado = true;
                     }
+                    ui.add_space(10.0);
+                    if ui
+                        .add_sized(
+                            Vec2::new(ui.available_width(), 46.0),
+                            boton_p("Guardar", EstiloBoton::Primario, accent),
+                        )
+                        .clicked()
+                    {
+                        cerrar = true;
+                    }
                 } else {
                     for (i, (texto, activo)) in opciones.iter().enumerate() {
-                        let marca = if *activo { "✅  " } else { "     " };
-                        let b = ui.add_sized(
-                            Vec2::new(ui.available_width(), 50.0),
-                            egui::Button::new(
-                                RichText::new(format!("{marca}{texto}")).size(15.5).color(
-                                    if *activo {
-                                        accent
-                                    } else {
-                                        Color32::from_rgb(228, 226, 238)
-                                    },
-                                ),
-                            )
-                            .fill(if *activo {
-                                accent.gamma_multiply(0.14)
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(10.0),
-                        );
-                        if b.clicked() {
+                        if fila_radio(ui, texto, *activo, accent).clicked() {
                             elegido = Some(i);
                         }
                     }
-                }
-                ui.add_space(8.0);
-                if ui
-                    .add_sized(Vec2::new(ui.available_width(), TOQUE), super::btn("listo"))
-                    .clicked()
-                {
-                    cerrar = true;
+                    ui.add_space(10.0);
+                    if ui
+                        .add_sized(
+                            Vec2::new(ui.available_width(), 46.0),
+                            boton_p("Listo", EstiloBoton::Primario, accent),
+                        )
+                        .clicked()
+                    {
+                        cerrar = true;
+                    }
                 }
             });
 
@@ -1643,31 +2398,26 @@ impl FemApp {
         };
         let frac = listas as f32 / total as f32;
         let y = if tira {
-            area.top() + 78.0
+            area.top() + self.movil.safe_top + 78.0
         } else {
-            area.bottom() - 88.0
+            area.bottom() - 98.0
         };
-        let r = Rect::from_center_size(Pos2::new(area.center().x, y), Vec2::new(172.0, 32.0));
+        let r = Rect::from_center_size(Pos2::new(area.center().x, y), Vec2::new(176.0, 34.0));
         let p = ui.painter();
-        p.rect_filled(r, 16.0, Color32::from_rgba_unmultiplied(20, 19, 27, 228));
-        p.rect_stroke(
-            r,
-            16.0,
-            Stroke::new(1.0, Color32::from_rgb(48, 46, 62)),
-            egui::StrokeKind::Inside,
-        );
+        p.rect_filled(r, 17.0, con_alfa(SUPERFICIE, 232));
+        p.rect_stroke(r, 17.0, Stroke::new(1.0, LINEA), egui::StrokeKind::Inside);
         p.text(
-            r.center() + Vec2::new(0.0, -4.0),
+            r.center() + Vec2::new(0.0, -4.5),
             Align2::CENTER_CENTER,
             format!("cargando {listas}/{total}"),
-            FontId::proportional(13.0),
-            Color32::from_rgb(206, 203, 220),
+            FontId::proportional(12.5),
+            TEXTO,
         );
         let barra = Rect::from_min_size(
-            Pos2::new(r.left() + 12.0, r.bottom() - 10.0),
-            Vec2::new(r.width() - 24.0, 3.0),
+            Pos2::new(r.left() + 14.0, r.bottom() - 11.0),
+            Vec2::new(r.width() - 28.0, 3.0),
         );
-        p.rect_filled(barra, 1.5, Color32::from_rgb(52, 50, 66));
+        p.rect_filled(barra, 1.5, LINEA);
         p.rect_filled(
             Rect::from_min_size(barra.min, Vec2::new(barra.width() * frac.max(0.02), 3.0)),
             1.5,
@@ -1919,11 +2669,12 @@ impl FemApp {
                     ui.painter().rect_filled(fill, 6.0, accent);
                 }
                 let br = ui.allocate_rect(bar.expand(8.0), Sense::click_and_drag());
-                if (br.clicked() || br.dragged()) && dur > 0.0 {
-                    if let Some(pt) = br.interact_pointer_pos() {
-                        let f = ((pt.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
-                        seek_to = Some(f * dur);
-                    }
+                if (br.clicked() || br.dragged())
+                    && dur > 0.0
+                    && let Some(pt) = br.interact_pointer_pos()
+                {
+                    let f = ((pt.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+                    seek_to = Some(f * dur);
                 }
                 let t = format!(
                     "{}/{}",
@@ -1941,20 +2692,16 @@ impl FemApp {
                     FontId::proportional(14.0),
                     Color32::WHITE,
                 );
-                if let Some(s) = seek_to {
-                    if let Some(v) = &mut self.video {
-                        v.buscar(s);
-                    }
+                if let Some(s) = seek_to
+                    && let Some(v) = &mut self.video
+                {
+                    v.buscar(s);
                 }
-                if mute_click {
-                    if let Some(v) = &mut self.video {
-                        v.set_muted(!v.muted);
-                    }
+                if mute_click && let Some(v) = &mut self.video {
+                    v.set_muted(!v.muted);
                 }
-                if toggle {
-                    if let Some(v) = &mut self.video {
-                        v.play_pause();
-                    }
+                if toggle && let Some(v) = &mut self.video {
+                    v.play_pause();
                 }
             }
         } else if let Some(t) = &self.full {
@@ -2024,20 +2771,18 @@ impl FemApp {
             mostrar_caratula = true;
         }
 
-        if mostrar_caratula {
-            if let Some(t) = self.thumbs.get(&(p.fuente, p.id)) {
-                let (w, h) = (t.w as f32, t.h as f32);
-                if w > 0.0 && h > 0.0 {
-                    let fit = (area.width() / w).min(area.height() / h) * 0.9;
-                    let size = Vec2::new(w * fit, h * fit);
-                    let r = Rect::from_center_size(area.center() + Vec2::new(0.0, -30.0), size);
-                    ui.painter().image(
-                        t.handle.id(),
-                        r,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::from_white_alpha(235),
-                    );
-                }
+        if mostrar_caratula && let Some(t) = self.thumbs.get(&(p.fuente, p.id)) {
+            let (w, h) = (t.w as f32, t.h as f32);
+            if w > 0.0 && h > 0.0 {
+                let fit = (area.width() / w).min(area.height() / h) * 0.9;
+                let size = Vec2::new(w * fit, h * fit);
+                let r = Rect::from_center_size(area.center() + Vec2::new(0.0, -30.0), size);
+                ui.painter().image(
+                    t.handle.id(),
+                    r,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::from_white_alpha(235),
+                );
             }
         }
 
@@ -2073,8 +2818,12 @@ impl FemApp {
         // En pantalla completa (sin barras) el contenido ocupa todo; un
         // toque sobre una página alterna las barras.
         let barras = self.movil.barras;
-        let top_h = if barras { 54.0 } else { 0.0 };
-        let bar_h = if barras { 64.0 } else { 0.0 };
+        let top_h = if barras {
+            58.0 + self.movil.safe_top
+        } else {
+            0.0
+        };
+        let bar_h = if barras { 78.0 } else { 0.0 };
         let visible = Rect::from_min_max(
             Pos2::new(area.left(), area.top() + top_h),
             Pos2::new(area.right(), area.bottom() - bar_h),
@@ -2203,7 +2952,7 @@ impl FemApp {
                             .map(|pos| pos.y)
                             .unwrap_or(area.center().y);
                         let en_barra =
-                            barras && (y_tap < area.top() + 54.0 || y_tap > area.bottom() - 64.0);
+                            barras && (y_tap < area.top() + top_h || y_tap > area.bottom() - bar_h);
                         if !en_barra {
                             if self.eh_fallos.contains(&i) {
                                 self.reintentar_pagina(i);
@@ -2287,96 +3036,115 @@ impl FemApp {
         idx: usize,
         accent: Color32,
     ) {
-        let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), 54.0));
-        degradado(ui.painter(), top, 205, 0);
+        let safe = self.movil.safe_top;
+        let alto_top = 58.0 + safe;
+        let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), alto_top));
+        degradado(ui.painter(), top, 190, 0);
 
         let cerrar = Rect::from_min_size(
-            Pos2::new(top.left() + 6.0, top.top() + 5.0),
-            Vec2::splat(44.0),
+            Pos2::new(area.left() + 12.0, area.top() + safe + 8.0),
+            Vec2::splat(42.0),
         );
-        let b = ui.put(
+        let b = boton_icono_redondo(
+            ui,
             cerrar,
-            egui::Button::new(RichText::new("×").size(20.0))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE),
+            Id::unique("fh_tira_cerrar"),
+            Icono::Cerrar,
+            con_alfa(SUPERFICIE, 220),
+            Stroke::new(1.0, con_alfa(LINEA, 230)),
+            TEXTO,
         );
         let titulo = match self.eh_total {
             Some(t) => format!("#{}  ·  pág {}/{}", p.id, self.eh_idx + 1, t),
             None => format!("#{}  ·  pág {}", p.id, self.eh_idx + 1),
         };
         ui.painter().text(
-            Pos2::new(cerrar.right() + 10.0, top.center().y),
+            Pos2::new(cerrar.right() + 12.0, cerrar.center().y),
             Align2::LEFT_CENTER,
             titulo,
-            FontId::proportional(14.0),
+            FontId::proportional(14.5),
             Color32::WHITE,
         );
         let total = self.eh_total.unwrap_or(self.eh_urls.len()).max(1);
         let frac = ((self.eh_idx + 1) as f32 / total as f32).clamp(0.0, 1.0);
+        let linea = Rect::from_min_size(
+            Pos2::new(area.left() + 14.0, area.top() + safe + 52.0),
+            Vec2::new(area.width() - 28.0, 3.5),
+        );
+        ui.painter().rect_filled(linea, 2.0, con_alfa(LINEA, 190));
         ui.painter().rect_filled(
-            Rect::from_min_size(
-                Pos2::new(top.left(), top.bottom() - 2.0),
-                Vec2::new(top.width() * frac, 2.0),
-            ),
-            0.0,
+            Rect::from_min_size(linea.min, Vec2::new((linea.width() * frac).max(4.0), 3.5)),
+            2.0,
             accent,
         );
-        // La barra se toca o arrastra para saltar de página. Se lee el
-        // puntero directamente: así funciona aunque la imagen de fondo
-        // reclame el clic.
         let zona = Rect::from_min_size(
-            Pos2::new(top.left(), top.bottom() - 22.0),
-            Vec2::new(top.width(), 22.0),
+            Pos2::new(area.left(), area.top() + safe + 36.0),
+            Vec2::new(area.width(), 30.0),
         );
         if let Some(pag) = zona_progreso(ui, zona, total) {
             self.ir_a_pagina(pag);
         }
-        if b.clicked() {
+        if b {
             self.close_viewer();
             return;
         }
 
+        // Dock inferior flotante con dos píldoras: favorita y guardar.
         let bar = Rect::from_min_size(
-            Pos2::new(area.left(), area.bottom() - 64.0),
-            Vec2::new(area.width(), 64.0),
+            Pos2::new(area.left(), area.bottom() - 106.0),
+            Vec2::new(area.width(), 106.0),
         );
-        degradado(ui.painter(), bar, 0, 205);
-        let margen = 8.0;
-        let w = (bar.width() - margen * 2.0 - 8.0) / 2.0;
-        let alto = 48.0;
-        let y = bar.top() + (bar.height() - alto) / 2.0;
-        let rect_de = |i: usize| {
-            Rect::from_min_size(
-                Pos2::new(bar.left() + margen + i as f32 * (w + 8.0), y),
-                Vec2::new(w, alto),
-            )
-        };
+        degradado(ui.painter(), bar, 0, 180);
+        let dock_w = (area.width() - 32.0).clamp(240.0, 320.0);
+        let dock = Rect::from_min_size(
+            Pos2::new(area.center().x - dock_w / 2.0, area.bottom() - 16.0 - 62.0),
+            Vec2::new(dock_w, 62.0),
+        );
+        ui.painter().rect_filled(
+            dock.translate(Vec2::new(0.0, 2.0)),
+            31.0,
+            Color32::from_black_alpha(120),
+        );
+        ui.painter()
+            .rect_filled(dock, 31.0, con_alfa(SUPERFICIE, 238));
+        ui.painter().rect_stroke(
+            dock,
+            31.0,
+            Stroke::new(1.0, LINEA),
+            egui::StrokeKind::Inside,
+        );
+        let w_b = (dock.width() - 12.0 - 8.0) / 2.0;
+        let r_fav = Rect::from_min_size(
+            Pos2::new(dock.left() + 6.0, dock.top() + 8.0),
+            Vec2::new(w_b, 46.0),
+        );
+        let r_guardar = Rect::from_min_size(
+            Pos2::new(r_fav.right() + 8.0, dock.top() + 8.0),
+            Vec2::new(w_b, 46.0),
+        );
         let es_fav = self.store.find_favorita(p.fuente, p.id).is_some();
-        let boton = |ui: &mut egui::Ui, r: Rect, txt: &str, color: Color32| -> bool {
-            ui.put(
-                r,
-                egui::Button::new(RichText::new(txt).size(22.0).color(color))
-                    .fill(Color32::from_rgb(30, 28, 40))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 58, 74)))
-                    .corner_radius(12.0),
-            )
-            .clicked()
-        };
         // Un solo botón de guardado: guarda la página que se está viendo
         // arriba (la misma que dice la cabecera).
-        if boton(
+        if boton_dock_pildora(
             ui,
-            rect_de(0),
-            if es_fav { "♥" } else { "♡" },
-            if es_fav {
-                accent
-            } else {
-                Color32::from_rgb(220, 220, 230)
-            },
+            r_fav,
+            Id::unique("fh_tira_fav"),
+            "Favorita",
+            Icono::Corazon,
+            es_fav,
+            accent,
         ) {
             self.toggle_fav(idx);
         }
-        if boton(ui, rect_de(1), "💾", Color32::from_rgb(220, 220, 230)) {
+        if boton_dock_pildora(
+            ui,
+            r_guardar,
+            Id::unique("fh_tira_guardar"),
+            "Guardar",
+            Icono::Guardar,
+            false,
+            accent,
+        ) {
             self.save_post(idx);
         }
     }
@@ -2390,19 +3158,23 @@ impl FemApp {
         n: usize,
         accent: Color32,
     ) {
-        // ---- barra superior ----
-        let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), 54.0));
-        degradado(ui.painter(), top, 205, 0);
+        let safe = self.movil.safe_top;
+        // ---- barra superior ligera ----
+        let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), 58.0 + safe));
+        degradado(ui.painter(), top, 190, 0);
 
         let cerrar = Rect::from_min_size(
-            Pos2::new(top.left() + 6.0, top.top() + 5.0),
-            Vec2::splat(44.0),
+            Pos2::new(area.left() + 12.0, area.top() + safe + 8.0),
+            Vec2::splat(42.0),
         );
-        let b = ui.put(
+        let b = boton_icono_redondo(
+            ui,
             cerrar,
-            egui::Button::new(RichText::new("×").size(20.0))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE),
+            Id::unique("fh_visor_cerrar"),
+            Icono::Cerrar,
+            con_alfa(SUPERFICIE, 220),
+            Stroke::new(1.0, con_alfa(LINEA, 230)),
+            TEXTO,
         );
         let titulo = if self.eh_clave.is_some() {
             match self.eh_total {
@@ -2413,10 +3185,10 @@ impl FemApp {
             format!("#{}  ·  {}/{}", p.id, idx + 1, n)
         };
         ui.painter().text(
-            Pos2::new(cerrar.right() + 10.0, top.center().y),
+            Pos2::new(cerrar.right() + 12.0, cerrar.center().y),
             Align2::LEFT_CENTER,
             titulo,
-            FontId::proportional(14.0),
+            FontId::proportional(14.5),
             Color32::WHITE,
         );
 
@@ -2425,77 +3197,93 @@ impl FemApp {
         if self.eh_clave.is_some() {
             let total = self.eh_total.unwrap_or(self.eh_urls.len()).max(1);
             let frac = ((self.eh_idx + 1) as f32 / total as f32).clamp(0.0, 1.0);
+            let linea = Rect::from_min_size(
+                Pos2::new(area.left() + 14.0, area.top() + safe + 52.0),
+                Vec2::new(area.width() - 28.0, 3.5),
+            );
+            ui.painter().rect_filled(linea, 2.0, con_alfa(LINEA, 190));
             ui.painter().rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(top.left(), top.bottom() - 2.0),
-                    Vec2::new(top.width() * frac, 2.0),
-                ),
-                0.0,
+                Rect::from_min_size(linea.min, Vec2::new((linea.width() * frac).max(4.0), 3.5)),
+                2.0,
                 accent,
             );
             let zona = Rect::from_min_size(
-                Pos2::new(top.left(), top.bottom() - 22.0),
-                Vec2::new(top.width(), 22.0),
+                Pos2::new(area.left(), area.top() + safe + 36.0),
+                Vec2::new(area.width(), 30.0),
             );
             if let Some(pag) = zona_progreso(ui, zona, total) {
                 self.ir_a_pagina(pag);
             }
         }
 
-        // ---- barra inferior de acciones ----
+        // ---- dock inferior flotante con 4 acciones redondas ----
         let bar = Rect::from_min_size(
-            Pos2::new(area.left(), area.bottom() - 64.0),
-            Vec2::new(area.width(), 64.0),
+            Pos2::new(area.left(), area.bottom() - 106.0),
+            Vec2::new(area.width(), 106.0),
         );
-        degradado(ui.painter(), bar, 0, 205);
-
-        let margen = 8.0;
-        let w = (bar.width() - margen * 2.0 - 8.0 * 3.0) / 4.0;
-        let alto = 48.0;
-        let y = bar.top() + (bar.height() - alto) / 2.0;
-        let rect_de = |i: usize| {
-            Rect::from_min_size(
-                Pos2::new(bar.left() + margen + i as f32 * (w + 8.0), y),
-                Vec2::new(w, alto),
-            )
-        };
-        let boton = |ui: &mut egui::Ui, r: Rect, txt: &str, color: Color32| -> bool {
-            ui.put(
-                r,
-                egui::Button::new(RichText::new(txt).size(22.0).color(color))
-                    .fill(Color32::from_rgb(30, 28, 40))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 58, 74)))
-                    .corner_radius(12.0),
-            )
-            .clicked()
-        };
-
+        degradado(ui.painter(), bar, 0, 180);
+        let dock_w = (area.width() - 32.0).clamp(220.0, 292.0);
+        let dock = Rect::from_min_size(
+            Pos2::new(area.center().x - dock_w / 2.0, area.bottom() - 16.0 - 62.0),
+            Vec2::new(dock_w, 62.0),
+        );
+        ui.painter().rect_filled(
+            dock.translate(Vec2::new(0.0, 2.0)),
+            31.0,
+            Color32::from_black_alpha(120),
+        );
+        ui.painter()
+            .rect_filled(dock, 31.0, con_alfa(SUPERFICIE, 238));
+        ui.painter().rect_stroke(
+            dock,
+            31.0,
+            Stroke::new(1.0, LINEA),
+            egui::StrokeKind::Inside,
+        );
+        let w_b = (dock.width() - 12.0) / 4.0;
         let es_fav = self.store.find_favorita(p.fuente, p.id).is_some();
         let mut accion: Option<Accion> = None;
-        if b.clicked() {
+        if b {
             self.close_viewer();
             return;
         }
-        if boton(ui, rect_de(0), "‹", accent) {
-            accion = Some(Accion::Ant);
-        }
-        if boton(
-            ui,
-            rect_de(1),
-            if es_fav { "♥" } else { "♡" },
-            if es_fav {
-                accent
+        for i in 0..4 {
+            let r = Rect::from_center_size(
+                Pos2::new(dock.left() + 6.0 + w_b * (i as f32 + 0.5), dock.center().y),
+                Vec2::splat(46.0),
+            );
+            let (id, activo) = match i {
+                0 => ("fh_visor_ant", false),
+                1 => ("fh_visor_fav", es_fav),
+                2 => ("fh_visor_guardar", false),
+                _ => ("fh_visor_sig", false),
+            };
+            let resp = ui.interact(r, Id::unique(id), Sense::click());
+            let (relleno, borde) = if activo {
+                (
+                    con_alfa(accent, 48),
+                    Stroke::new(1.2, con_alfa(accent, 150)),
+                )
             } else {
-                Color32::from_rgb(220, 220, 230)
-            },
-        ) {
-            accion = Some(Accion::Fav);
-        }
-        if boton(ui, rect_de(2), "💾", Color32::from_rgb(220, 220, 230)) {
-            self.save_post(idx);
-        }
-        if boton(ui, rect_de(3), "›", accent) {
-            accion = Some(Accion::Sig);
+                (con_alfa(SUPERFICIE_2, 200), Stroke::new(1.0, LINEA))
+            };
+            let pnt = ui.painter();
+            pnt.rect_filled(r, 23.0, relleno);
+            pnt.rect_stroke(r, 23.0, borde, egui::StrokeKind::Inside);
+            match i {
+                0 => pintar_icono(pnt, r.center(), 22.0, Icono::Atras, TEXTO, 1.9),
+                1 => pintar_corazon(pnt, r.center(), 20.0, activo, TEXTO, accent, 1.9),
+                2 => pintar_icono(pnt, r.center(), 22.0, Icono::Guardar, TEXTO, 1.9),
+                _ => pintar_icono(pnt, r.center(), 22.0, Icono::Siguiente, TEXTO, 1.9),
+            }
+            if resp.clicked() {
+                accion = Some(match i {
+                    0 => Accion::Ant,
+                    1 => Accion::Fav,
+                    2 => Accion::Guardar,
+                    _ => Accion::Sig,
+                });
+            }
         }
 
         match accion {
@@ -2510,6 +3298,7 @@ impl FemApp {
                 self.pan = Vec2::ZERO;
             }
             Some(Accion::Fav) => self.toggle_fav(idx),
+            Some(Accion::Guardar) => self.save_post(idx),
             None => {}
         }
     }
@@ -2525,6 +3314,7 @@ impl FemApp {
         };
         let ctx = self.ctx.clone();
         let pantalla = ctx.content_rect();
+        let accent = self.accent;
         let mut abrir = false;
         let mut guardar = false;
         let mut fav = false;
@@ -2534,89 +3324,127 @@ impl FemApp {
         // portada si aún no se abrió): el botón lo dice para no confundir.
         let texto_guardar = if p.fuente == Source::EHentai {
             match self.eh_ultima.get(&p.id) {
-                Some(&n) => format!("💾 guardar pág. {}", n + 1),
-                None => "💾 guardar portada".into(),
+                Some(&n) => format!("Guardar pág. {}", n + 1),
+                None => "Guardar portada".into(),
             }
         } else {
-            "💾 guardar".into()
+            "Guardar imagen".into()
+        };
+        let titulo = {
+            let t = titulo_post(&p);
+            if t.chars().count() > 64 {
+                let mut s: String = t.chars().take(63).collect();
+                s.push('…');
+                s
+            } else {
+                t.to_string()
+            }
         };
 
         // Fondo: tocar fuera de la hoja la cierra (y no toca la tarjeta).
         let fondo = egui::Area::new(Id::unique("fh_hoja_fondo"))
-            .order(egui::Order::Middle)
+            .order(egui::Order::Foreground)
             .fixed_pos(pantalla.left_top())
             .constrain(false)
             .show(&ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
                 ui.painter()
-                    .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(160));
                 resp.clicked()
             });
 
+        let ancho = (pantalla.width() - 36.0).max(240.0);
         let win = egui::Window::new("opciones")
             .id(Id::unique("fh_hoja"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -NAV_H - 8.0))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::ZERO)
             .order(egui::Order::Foreground)
             .resizable(false)
             .collapsible(false)
             .title_bar(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(28, 27, 38))
-                    .corner_radius(22.0)
-                    .inner_margin(egui::Margin::same(14)),
-            )
+            .movable(false)
+            .frame(marco_inferior(false))
             .show(&ctx, |ui| {
-                ui.set_width(300.0);
+                ui.set_width(ancho);
                 asa(ui);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("#{}", p.id)).size(16.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let x = ui.add(
-                            egui::Button::new(RichText::new("×").size(22.0))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
+                    ui.vertical(|ui| {
+                        ui.set_width((ancho - 48.0).max(100.0));
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if titulo.is_empty() {
+                                    format!("#{}", p.id)
+                                } else {
+                                    titulo.clone()
+                                })
+                                .size(17.5)
+                                .strong()
+                                .color(TEXTO),
+                            )
+                            .wrap(),
                         );
-                        if x.clicked() {
+                        ui.label(
+                            RichText::new(format!("#{}  ·  {}", p.id, p.fuente.label()))
+                                .size(12.5)
+                                .color(APAGADO),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        if boton_icono_redondo(
+                            ui,
+                            r,
+                            Id::unique("fh_hoja_x"),
+                            Icono::Cerrar,
+                            SUPERFICIE_2,
+                            Stroke::new(1.0, LINEA),
+                            TEXTO,
+                        ) {
                             cerrar = true;
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(12.0);
                 if ui
-                    .add_sized(Vec2::new(ui.available_width(), TOQUE), super::btn("abrir"))
+                    .add_sized(
+                        Vec2::new(ui.available_width(), 48.0),
+                        boton_p("Abrir", EstiloBoton::Primario, accent),
+                    )
                     .clicked()
                 {
                     abrir = true;
                 }
-                if ui
-                    .add_sized(
-                        Vec2::new(ui.available_width(), TOQUE),
-                        super::btn(if es_fav {
-                            "quitar de favoritas"
-                        } else {
-                            "♥ favorita"
-                        }),
-                    )
-                    .clicked()
-                {
-                    fav = true;
-                }
-                if ui
-                    .add_sized(
-                        Vec2::new(ui.available_width(), TOQUE),
-                        super::btn(&texto_guardar),
-                    )
-                    .clicked()
-                {
-                    guardar = true;
-                }
-                if ui
-                    .add_sized(Vec2::new(ui.available_width(), TOQUE), super::btn("cerrar"))
-                    .clicked()
-                {
-                    cerrar = true;
-                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let w = (ui.available_width() - 8.0) / 2.0;
+                    if ui
+                        .add_sized(
+                            Vec2::new(w, 46.0),
+                            boton_p(
+                                if es_fav {
+                                    "Quitar favorita"
+                                } else {
+                                    "Favorita"
+                                },
+                                EstiloBoton::Suave,
+                                accent,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        fav = true;
+                    }
+                    if ui
+                        .add_sized(
+                            Vec2::new(w, 46.0),
+                            boton_p(&texto_guardar, EstiloBoton::Secundario, accent),
+                        )
+                        .clicked()
+                    {
+                        guardar = true;
+                    }
+                });
             });
 
         // Tocar fuera de la hoja cierra; dentro, no.
@@ -2684,9 +3512,15 @@ impl FemApp {
             return;
         }
         let ancla = if self.view_idx.is_some() {
-            (Align2::CENTER_TOP, Vec2::new(0.0, 64.0))
+            (
+                Align2::CENTER_TOP,
+                Vec2::new(0.0, 64.0 + self.movil.safe_top),
+            )
         } else {
-            (Align2::CENTER_BOTTOM, Vec2::new(0.0, -(NAV_H + 10.0)))
+            (
+                Align2::CENTER_BOTTOM,
+                Vec2::new(0.0, -(DOCK_H + DOCK_MARGEN + 16.0)),
+            )
         };
         let accent = self.accent;
         // El aviso no debe desbordar la pantalla (rutas largas de guardado).
@@ -2701,29 +3535,18 @@ impl FemApp {
             .anchor(ancla.0, ancla.1)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(
-                        0,
-                        0,
-                        0,
-                        (190 * a as u32 / 255) as u8,
-                    ))
+                    .fill(con_alfa(SUPERFICIE_2, (232.0 * alfa) as u8))
+                    .stroke(Stroke::new(1.0, con_alfa(LINEA, a)))
                     .corner_radius(999.0)
-                    .inner_margin(egui::Margin::symmetric(13, 6))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.x = 7.0;
                             let (punto, _) =
                                 ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                punto.center(),
-                                3.5,
-                                accent.gamma_multiply(alfa),
-                            );
-                            ui.label(
-                                RichText::new(&aviso)
-                                    .size(12.5)
-                                    .color(Color32::from_rgba_unmultiplied(235, 232, 245, a)),
-                            );
+                            ui.painter()
+                                .circle_filled(punto.center(), 3.5, con_alfa(accent, a));
+                            ui.label(RichText::new(&aviso).size(12.5).color(con_alfa(TEXTO, a)));
                         });
                     });
             });
@@ -2758,4 +3581,5 @@ enum Accion {
     Ant,
     Sig,
     Fav,
+    Guardar,
 }

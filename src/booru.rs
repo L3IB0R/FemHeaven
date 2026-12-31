@@ -187,6 +187,8 @@ pub struct Post {
     pub id: u64,
     pub fuente: Source,
     pub tags: String,
+    /// Título propio si la fuente lo da (E-Hentai); vacío en el resto.
+    pub titulo: String,
     pub score: i64,
     /// miniatura para la cuadrícula
     pub thumb: String,
@@ -593,6 +595,7 @@ pub fn parse_eh_busqueda(html: &str) -> Vec<Post> {
             id: gid,
             fuente: Source::EHentai,
             tags: format!("{titulo} {tags}").trim().to_string(),
+            titulo: titulo.clone(),
             // E-Hentai no da votos en el listado; el score queda en 0
             // (las páginas de la galería se leen al abrirla).
             score: 0,
@@ -916,6 +919,7 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
         id: id as u64,
         fuente: source,
         tags,
+        titulo: String::new(),
         score,
         thumb,
         view,
@@ -935,6 +939,7 @@ mod tests {
             id,
             fuente,
             tags: String::new(),
+            titulo: String::new(),
             score: 0,
             thumb: String::new(),
             view: String::new(),

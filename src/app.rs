@@ -185,24 +185,6 @@ fn pill(ui: &mut egui::Ui, titulo: &str, valor: String, accent: Color32) {
         });
 }
 
-/// Versión compacta de [`pill`] para la pantalla del teléfono: tres
-/// tarjetas de estadísticas caben en una fila sin cortarse.
-#[cfg(target_os = "android")]
-fn pill_movil(ui: &mut egui::Ui, titulo: &str, valor: String, accent: Color32) {
-    egui::Frame::new()
-        .fill(accent.gamma_multiply(0.16))
-        .corner_radius(999.0)
-        .stroke(Stroke::new(1.0, accent.gamma_multiply(0.55)))
-        .inner_margin(egui::Margin::symmetric(13, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new(titulo).size(13.5).weak());
-                ui.label(RichText::new(valor).size(17.5).strong().color(accent));
-            });
-        });
-}
-
 /// Columna centrada de ancho fijo: el contenido nunca pega a los bordes.
 fn column<R>(ui: &mut egui::Ui, max: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let w = max.min(ui.available_width());
@@ -550,6 +532,7 @@ fn favorita_to_post(f: &Favorita) -> Post {
         id: f.id,
         fuente: f.fuente,
         tags: f.tags.clone(),
+        titulo: String::new(),
         score: f.score,
         thumb: f.thumb.clone(),
         view: f.view.clone(),
@@ -1575,6 +1558,7 @@ impl FemApp {
             id,
             fuente: Source::EHentai,
             tags: "galería desde enlace".into(),
+            titulo: "galería desde enlace".into(),
             score: 0,
             thumb: String::new(),
             view: url,
@@ -1928,111 +1912,177 @@ impl FemApp {
             cerrar = true;
         }
 
+        // Paleta local (la misma del lavado de cara móvil).
+        let hoja_bg = Color32::from_rgb(24, 22, 33);
+        let superficie = Color32::from_rgb(29, 27, 38);
+        let superficie_2 = Color32::from_rgb(41, 38, 53);
+        let linea = Color32::from_rgb(54, 50, 70);
+        let texto = Color32::from_rgb(242, 240, 248);
+        let apagado = Color32::from_rgb(162, 158, 178);
+
         // Fondo: tocar fuera de la tarjeta cierra.
         let fondo = egui::Area::new(egui::Id::unique("fh_ehvista_fondo"))
-            .order(egui::Order::Middle)
+            .order(egui::Order::Foreground)
             .fixed_pos(pantalla.left_top())
             .constrain(false)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
                 ui.painter()
-                    .rect_filled(rect, 0.0, Color32::from_black_alpha(155));
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(165));
                 resp.clicked()
             });
         if fondo.inner {
             cerrar = true;
         }
 
-        let ancho = (pantalla.width() - 28.0).clamp(280.0, 390.0);
-        let alto_scroll = (pantalla.height() * 0.56).clamp(220.0, 520.0);
+        // En Android se presenta como hoja inferior de borde a borde; en
+        // escritorio sigue siendo una tarjeta centrada.
+        #[cfg(target_os = "android")]
+        let es_hoja = true;
+        #[cfg(not(target_os = "android"))]
+        let es_hoja = false;
+        let ancho_total = if es_hoja {
+            pantalla.width()
+        } else {
+            (pantalla.width() - 40.0).clamp(280.0, 390.0)
+        };
+        let margen_lat = if es_hoja { 18.0 } else { 16.0 };
+        let ancho = (ancho_total - margen_lat * 2.0).max(220.0);
+        let alto_scroll = if es_hoja {
+            (pantalla.height() * 0.58).clamp(220.0, 540.0)
+        } else {
+            (pantalla.height() * 0.56).clamp(220.0, 520.0)
+        };
         let tomando = meta.is_none() && error.is_none();
 
+        let marco = if es_hoja {
+            egui::Frame::new()
+                .fill(hoja_bg)
+                .corner_radius(egui::CornerRadius {
+                    nw: 28,
+                    ne: 28,
+                    sw: 0,
+                    se: 0,
+                })
+                .stroke(Stroke::new(1.0, linea))
+                .inner_margin(egui::Margin {
+                    left: 18,
+                    right: 18,
+                    top: 6,
+                    bottom: 22,
+                })
+                .outer_margin(egui::Margin::ZERO)
+        } else {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(26, 25, 36))
+                .corner_radius(26.0)
+                .stroke(Stroke::new(1.0, linea))
+                .inner_margin(egui::Margin::same(16))
+        };
+
+        let ancla = if es_hoja {
+            (Align2::CENTER_BOTTOM, Vec2::ZERO)
+        } else {
+            (Align2::CENTER_CENTER, Vec2::new(0.0, -8.0))
+        };
         egui::Window::new("vista_eh")
             .id(egui::Id::unique("fh_ehvista"))
-            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -8.0))
+            .anchor(ancla.0, ancla.1)
             .order(egui::Order::Foreground)
             .resizable(false)
             .collapsible(false)
             .title_bar(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(26, 25, 36))
-                    .corner_radius(22.0)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(58, 56, 76)))
-                    .inner_margin(egui::Margin::same(14)),
-            )
+            .movable(false)
+            .frame(marco)
             .show(ctx, |ui| {
                 ui.set_width(ancho);
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
-                // Cabecera: id, categoría y cerrar.
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("#{}", post.id))
-                            .size(16.0)
-                            .strong()
-                            .color(Color32::from_rgb(236, 234, 246)),
+                if es_hoja {
+                    // Asa de la hoja.
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(ancho, 14.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(r.center(), Vec2::new(42.0, 4.0)),
+                        2.0,
+                        Color32::from_rgb(76, 72, 94),
                     );
-                    if let Some(m) = &meta
-                        && !m.categoria.is_empty()
-                    {
-                        egui::Frame::new()
-                            .fill(accent.gamma_multiply(0.18))
-                            .corner_radius(999.0)
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(&m.categoria).size(11.5).color(accent));
-                            });
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let x = ui.add(
-                            egui::Button::new(RichText::new("×").size(22.0))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                        );
-                        if x.clicked() {
-                            cerrar = true;
-                        }
-                    });
-                });
+                }
 
                 egui::ScrollArea::vertical()
                     .id_salt("fh_ehvista_scroll")
                     .max_height(alto_scroll)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
-                        // Miniatura de la galería (la de la tarjeta).
-                        let alto_img = (ancho * 0.55).clamp(140.0, 220.0);
+                        // Portada redondeada grande con la miniatura.
+                        let alto_img = (ancho * 0.52).clamp(140.0, 210.0);
                         let (r, _) =
                             ui.allocate_exact_size(Vec2::new(ancho, alto_img), Sense::hover());
                         let p = ui.painter();
-                        p.rect_filled(r, 14.0, Color32::from_rgb(18, 17, 25));
-                        if let Some(t) = self.thumbs.get(&(post.fuente, post.id)) {
-                            let (w, h) = (t.w as f32, t.h as f32);
-                            if w > 0.0 && h > 0.0 {
-                                let fit = (r.width() / w).min(r.height() / h);
-                                let size =
-                                    Vec2::new(w * fit, h * fit).min(r.size() - Vec2::splat(4.0));
-                                let dst =
-                                    Rect::from_center_size(r.center(), size.max(Vec2::splat(1.0)));
-                                let clip = p.with_clip_rect(r.shrink(1.0));
-                                clip.image(
-                                    t.handle.id(),
-                                    dst,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
+                        p.rect_filled(r, 20.0, superficie);
+                        if let Some(t) = self.thumbs.get(&(post.fuente, post.id))
+                            && t.w > 0
+                            && t.h > 0
+                        {
+                            let ratio = alto_img / ancho;
+                            let rt = t.h as f32 / t.w as f32;
+                            let uv = if (rt - ratio).abs() < 0.01 {
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                            } else if rt > ratio {
+                                let frac = ratio / rt;
+                                let m = (1.0 - frac) / 2.0;
+                                Rect::from_min_max(Pos2::new(0.0, m), Pos2::new(1.0, 1.0 - m))
+                            } else {
+                                let frac = rt / ratio;
+                                let m = (1.0 - frac) / 2.0;
+                                Rect::from_min_max(Pos2::new(m, 0.0), Pos2::new(1.0 - m, 1.0))
+                            };
+                            egui::Image::new(&t.handle)
+                                .corner_radius(20.0)
+                                .uv(uv)
+                                .fit_to_exact_size(r.size())
+                                .paint_at(ui, r);
+                        } else {
+                            let spinner = Rect::from_center_size(r.center(), Vec2::splat(28.0));
+                            if tomando {
+                                ui.put(spinner, egui::Spinner::new().size(26.0).color(accent));
+                            } else {
+                                ui.painter().text(
+                                    r.center(),
+                                    Align2::CENTER_CENTER,
+                                    "miniatura",
+                                    FontId::proportional(13.0),
+                                    apagado,
                                 );
                             }
-                        } else {
-                            p.text(
-                                r.center(),
-                                Align2::CENTER_CENTER,
-                                "miniatura",
-                                FontId::proportional(13.0),
-                                Color32::from_rgb(100, 98, 118),
-                            );
+                        }
+                        // Cerrar flotando sobre la esquina de la portada.
+                        let xr = Rect::from_center_size(
+                            Pos2::new(r.right() - 22.0, r.top() + 22.0),
+                            Vec2::splat(38.0),
+                        );
+                        let bx = ui.interact(xr, egui::Id::unique("fh_ehvista_x"), Sense::click());
+                        let px = ui.painter();
+                        px.circle_filled(xr.center(), 19.0, Color32::from_black_alpha(150));
+                        let stx = Stroke::new(1.8, texto);
+                        px.line_segment(
+                            [
+                                xr.center() + Vec2::new(-5.0, -5.0),
+                                xr.center() + Vec2::new(5.0, 5.0),
+                            ],
+                            stx,
+                        );
+                        px.line_segment(
+                            [
+                                xr.center() + Vec2::new(5.0, -5.0),
+                                xr.center() + Vec2::new(-5.0, 5.0),
+                            ],
+                            stx,
+                        );
+                        if bx.clicked() {
+                            cerrar = true;
                         }
 
-                        // Título (mientras llegan los datos, el de la tarjeta).
+                        // Título (mientras llegan los datos, el que ya tiene la tarjeta).
                         let titulo = meta
                             .as_ref()
                             .map(|m| m.titulo.clone())
@@ -2040,31 +2090,72 @@ impl FemApp {
                             .unwrap_or_else(|| {
                                 if tomando {
                                     String::new()
+                                } else if !post.titulo.is_empty()
+                                    && post.titulo != "galería desde enlace"
+                                {
+                                    post.titulo.clone()
                                 } else {
                                     post.tags.clone()
                                 }
                             });
+                        ui.add_space(6.0);
                         if !titulo.is_empty() {
-                            ui.add_space(2.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(titulo)
-                                        .size(17.5)
-                                        .strong()
-                                        .color(Color32::from_rgb(242, 240, 252)),
+                                    RichText::new(titulo).size(20.0).strong().color(texto),
                                 )
                                 .wrap(),
                             );
                         }
 
+                        // Categoría e idioma como píldoras.
+                        if let Some(m) = &meta
+                            && (!m.categoria.is_empty() || !m.idioma.is_empty())
+                        {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                if !m.categoria.is_empty() {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(
+                                            accent.r(),
+                                            accent.g(),
+                                            accent.b(),
+                                            46,
+                                        ))
+                                        .corner_radius(999.0)
+                                        .inner_margin(egui::Margin::symmetric(12, 5))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(&m.categoria)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(accent),
+                                            );
+                                        });
+                                }
+                                if !m.idioma.is_empty() {
+                                    egui::Frame::new()
+                                        .fill(superficie_2)
+                                        .corner_radius(999.0)
+                                        .inner_margin(egui::Margin::symmetric(12, 5))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(&m.idioma).size(12.5).color(texto),
+                                            );
+                                        });
+                                }
+                            });
+                        }
+
                         if tomando {
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                             ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new().size(18.0));
+                                ui.add(egui::Spinner::new().size(18.0).color(accent));
                                 ui.label(
-                                    RichText::new("leyendo datos de la galería…")
+                                    RichText::new("Leyendo datos de la galería…")
                                         .size(13.0)
-                                        .color(Color32::from_rgb(170, 168, 188)),
+                                        .color(apagado),
                                 );
                             });
                         }
@@ -2072,7 +2163,7 @@ impl FemApp {
                             ui.add_space(4.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("no pude leer los datos: {e}"))
+                                    RichText::new(format!("No pude leer los datos: {e}"))
                                         .size(12.5)
                                         .color(Color32::from_rgb(221, 150, 158)),
                                 )
@@ -2085,18 +2176,32 @@ impl FemApp {
                             let artistas = m.artistas();
                             if !artistas.is_empty() {
                                 ui.add_space(6.0);
-                                ui.label(RichText::new("artista").size(11.0).weak());
+                                ui.label(RichText::new("Artista").size(12.0).color(apagado));
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                     for a in &artistas {
                                         let b = ui.add(
                                             egui::Button::new(
                                                 RichText::new(format!("{a}  ›"))
-                                                    .size(14.5)
+                                                    .size(13.5)
                                                     .strong()
                                                     .color(accent),
                                             )
-                                            .fill(accent.gamma_multiply(0.16))
-                                            .stroke(Stroke::new(1.0, accent.gamma_multiply(0.7)))
+                                            .fill(Color32::from_rgba_unmultiplied(
+                                                accent.r(),
+                                                accent.g(),
+                                                accent.b(),
+                                                40,
+                                            ))
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                Color32::from_rgba_unmultiplied(
+                                                    accent.r(),
+                                                    accent.g(),
+                                                    accent.b(),
+                                                    140,
+                                                ),
+                                            ))
                                             .corner_radius(999.0),
                                         );
                                         if b.clicked() {
@@ -2107,16 +2212,17 @@ impl FemApp {
                             }
                             // Subidor: también buscable (E-Hentai lo admite).
                             if !m.subidor.is_empty() {
+                                ui.add_space(2.0);
+                                ui.label(RichText::new("Subido por").size(12.0).color(apagado));
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("subido por").size(11.0).weak());
                                     let b = ui.add(
                                         egui::Button::new(
                                             RichText::new(format!("{}  ›", m.subidor))
-                                                .size(13.5)
-                                                .color(Color32::from_rgb(224, 222, 238)),
+                                                .size(13.0)
+                                                .color(texto),
                                         )
-                                        .fill(Color32::from_rgb(36, 34, 50))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(72, 70, 92)))
+                                        .fill(superficie_2)
+                                        .stroke(Stroke::new(1.0, linea))
                                         .corner_radius(999.0),
                                     );
                                     if b.clicked() {
@@ -2140,9 +2246,6 @@ impl FemApp {
                             if !m.favoritos.is_empty() {
                                 datos.push(format!("♥ {}", m.favoritos));
                             }
-                            if !m.idioma.is_empty() {
-                                datos.push(m.idioma.clone());
-                            }
                             if !m.tamano.is_empty() {
                                 datos.push(m.tamano.clone());
                             }
@@ -2150,12 +2253,12 @@ impl FemApp {
                                 datos.push(m.fecha.clone());
                             }
                             if !datos.is_empty() {
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(datos.join("  ·  "))
                                             .size(12.5)
-                                            .color(Color32::from_rgb(182, 179, 200)),
+                                            .color(apagado),
                                     )
                                     .wrap(),
                                 );
@@ -2172,23 +2275,24 @@ impl FemApp {
                                 })
                                 .collect();
                             if !otros.is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new("etiquetas").size(11.0).weak());
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("Etiquetas").size(12.0).color(apagado));
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                                     for (ns, t) in otros {
-                                        let texto = if ns.is_empty() {
+                                        let texto_tag = if ns.is_empty() {
                                             t.clone()
                                         } else {
                                             format!("{ns}: {t}")
                                         };
                                         let b = ui.add(
                                             egui::Button::new(
-                                                RichText::new(texto)
-                                                    .size(11.5)
-                                                    .color(Color32::from_rgb(214, 211, 230)),
+                                                RichText::new(texto_tag)
+                                                    .size(12.0)
+                                                    .color(Color32::from_rgb(224, 221, 236)),
                                             )
-                                            .fill(Color32::from_rgb(34, 32, 46))
-                                            .stroke(Stroke::new(1.0, Color32::from_rgb(64, 62, 82)))
+                                            .fill(superficie_2)
+                                            .stroke(Stroke::new(1.0, linea))
                                             .corner_radius(999.0),
                                         );
                                         if b.clicked() {
@@ -2201,22 +2305,36 @@ impl FemApp {
                                 });
                             }
                         }
+                        ui.add_space(8.0);
                     });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+                let boton_p = |txt: String, primario: bool| -> egui::Button<'static> {
+                    if primario {
+                        egui::Button::new(
+                            RichText::new(txt)
+                                .size(16.0)
+                                .strong()
+                                .color(Color32::from_rgb(18, 15, 24)),
+                        )
+                        .fill(accent)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(999.0)
+                        .min_size(Vec2::new(0.0, 48.0))
+                    } else {
+                        egui::Button::new(RichText::new(txt).size(14.5).strong().color(texto))
+                            .fill(superficie_2)
+                            .stroke(Stroke::new(1.0, linea))
+                            .corner_radius(999.0)
+                            .min_size(Vec2::new(0.0, 44.0))
+                    }
+                };
                 // Pie: reintentar (si falló) y abrir la galería.
                 if error.is_some()
                     && ui
                         .add_sized(
-                            Vec2::new(ancho, 40.0),
-                            egui::Button::new(
-                                RichText::new("↻ reintentar datos")
-                                    .size(14.0)
-                                    .color(Color32::from_rgb(224, 222, 238)),
-                            )
-                            .fill(Color32::from_rgb(34, 32, 48))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(70, 68, 90)))
-                            .corner_radius(12.0),
+                            Vec2::new(ancho, 44.0),
+                            boton_p("Reintentar datos".into(), false),
                         )
                         .clicked()
                 {
@@ -2225,31 +2343,18 @@ impl FemApp {
                 if let Some(pag) = progreso {
                     if ui
                         .add_sized(
-                            Vec2::new(ancho, 46.0),
-                            egui::Button::new(
-                                RichText::new(format!("continuar en pág. {}", pag + 1))
-                                    .size(16.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(18, 17, 24)),
-                            )
-                            .fill(accent)
-                            .corner_radius(13.0),
+                            Vec2::new(ancho, 48.0),
+                            boton_p(format!("Continuar en página {}", pag + 1), true),
                         )
                         .clicked()
                     {
                         abrir_en = Some(pag);
                     }
+                    ui.add_space(4.0);
                     if ui
                         .add_sized(
-                            Vec2::new(ancho, 40.0),
-                            egui::Button::new(
-                                RichText::new("desde el principio")
-                                    .size(14.0)
-                                    .color(Color32::from_rgb(224, 222, 238)),
-                            )
-                            .fill(Color32::from_rgb(34, 32, 48))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(70, 68, 90)))
-                            .corner_radius(12.0),
+                            Vec2::new(ancho, 44.0),
+                            boton_p("Desde el principio".into(), false),
                         )
                         .clicked()
                     {
@@ -2257,15 +2362,8 @@ impl FemApp {
                     }
                 } else if ui
                     .add_sized(
-                        Vec2::new(ancho, 46.0),
-                        egui::Button::new(
-                            RichText::new("abrir galería")
-                                .size(16.0)
-                                .strong()
-                                .color(Color32::from_rgb(18, 17, 24)),
-                        )
-                        .fill(accent)
-                        .corner_radius(13.0),
+                        Vec2::new(ancho, 48.0),
+                        boton_p("Abrir galería".into(), true),
                     )
                     .clicked()
                 {

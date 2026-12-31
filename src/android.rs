@@ -9,6 +9,18 @@ use anyhow::{Result, anyhow, bail};
 use jni::objects::{JObject, JObjectArray, JString, JValue};
 use jni::{JNIEnv, JavaVM};
 
+/// Referencia global a la `NativeActivity` (la guarda `android_main`).
+/// El contexto de `ndk_context` es la `Application`, no sirve para pedir
+/// la ventana (`getWindow` solo existe en `Activity`).
+static ACTIVIDAD: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Guarda el puntero global de la actividad para las llamadas JNI que la
+/// necesitan (ventana, insets, pantalla inmersiva).
+pub fn guardar_actividad(ptr: *mut core::ffi::c_void) {
+    ACTIVIDAD.store(ptr, std::sync::atomic::Ordering::Release);
+}
+
 /// Ejecuta `f` con un `JNIEnv` adjunto al hilo actual y la actividad.
 fn con_actividad<T, F>(f: F) -> Result<T>
 where
@@ -22,7 +34,14 @@ where
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| anyhow!("JNI: no pude adjuntar el hilo: {e}"))?;
-    let actividad = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let act = ACTIVIDAD.load(std::sync::atomic::Ordering::Acquire);
+    let actividad = unsafe {
+        if act.is_null() {
+            JObject::from_raw(ctx.context().cast())
+        } else {
+            JObject::from_raw(act.cast())
+        }
+    };
     f(&mut env, &actividad)
 }
 
@@ -360,4 +379,105 @@ pub fn abrir_enlace(url: &str, mime: &str) -> Result<()> {
 /// Abre un vídeo por su URL con el reproductor del sistema.
 pub fn abrir_video(url: &str) -> Result<()> {
     abrir_enlace(url, "video/*")
+}
+
+/// Clase Java auxiliar (compilada a dex) que aplica la pantalla inmersiva
+/// en el hilo de interfaz de Android. Se incrusta en el binario y se carga
+/// con `DexClassLoader` la primera vez.
+const INMERSIVO_DEX: &[u8] = include_bytes!("../android/inmersivo.dex");
+
+/// Carga (si hace falta) la clase `Inmersivo` y devuelve su `JClass`.
+fn clase_inmersivo(env: &mut JNIEnv, actividad: &JObject) -> Result<jni::objects::JClass<'static>> {
+    let dir = crate::paths::cache_root();
+    let _ = std::fs::create_dir_all(&dir);
+    let dex = dir.join("inmersivo.dex");
+    let opt = dir.join("dex");
+    let _ = std::fs::create_dir_all(&opt);
+    if std::fs::metadata(&dex).map(|m| m.len()).unwrap_or(0) != INMERSIVO_DEX.len() as u64 {
+        std::fs::write(&dex, INMERSIVO_DEX)?;
+    }
+    let padre = env
+        .call_method(
+            actividad,
+            "getClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )?
+        .l()?;
+    let ruta_dex = env.new_string(dex.to_string_lossy())?;
+    let ruta_opt = env.new_string(opt.to_string_lossy())?;
+    let nulo = JObject::null();
+    let cargador = env.new_object(
+        "dalvik/system/DexClassLoader",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V",
+        &[
+            JValue::Object(&ruta_dex),
+            JValue::Object(&ruta_opt),
+            JValue::Object(&nulo),
+            JValue::Object(&padre),
+        ],
+    )?;
+    let nombre = env.new_string("com.akaomi.femheaven.Inmersivo")?;
+    let clase = env
+        .call_method(
+            &cargador,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&nombre)],
+        )?
+        .l()?;
+    // La referencia local sigue viva en este hilo mientras no se borre.
+    Ok(unsafe { jni::objects::JClass::from_raw(clase.into_raw()) })
+}
+
+/// Pone la app a pantalla completa inmersiva (sin barra de estado ni de
+/// navegación) y devuelve el alto del corte de cámara superior en unidades
+/// lógicas (dp), o `None` mientras Android aún no lo ha calculado.
+pub fn pantalla_inmersiva() -> Result<Option<f32>> {
+    con_actividad(|env, actividad| {
+        // La clase se carga una vez con el cargador de la app.
+        static CLASE: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
+            std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+        let mut ptr = CLASE.load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            let local = clase_inmersivo(env, actividad)?;
+            let global = env.new_global_ref(&local)?;
+            let raw = global.as_raw();
+            std::mem::forget(global);
+            CLASE.store(raw.cast(), std::sync::atomic::Ordering::Release);
+            ptr = raw.cast();
+        }
+        // SAFETY: `ptr` es una referencia global viva mientras viva la app.
+        let clase = unsafe { jni::objects::JClass::from_raw(ptr.cast()) };
+        let corte = env.get_static_field(&clase, "corte", "F")?.f()?;
+        // Se vuelve a pedir como mucho cada 450 ms (para reocultar las
+        // barras si el sistema las asomó al recuperar el foco).
+        static ULTIMO_ENVIO: std::sync::Mutex<Option<std::time::Instant>> =
+            std::sync::Mutex::new(None);
+        let ahora = std::time::Instant::now();
+        let toca = ULTIMO_ENVIO
+            .lock()
+            .ok()
+            .map(|mut u| match *u {
+                Some(t) if ahora.duration_since(t) < std::time::Duration::from_millis(450) => false,
+                _ => {
+                    *u = Some(ahora);
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if toca {
+            env.call_static_method(
+                &clase,
+                "aplicar",
+                "(Landroid/app/Activity;)V",
+                &[JValue::Object(actividad)],
+            )?;
+        }
+        if corte < 0.0 {
+            Ok(None)
+        } else {
+            Ok(Some(corte))
+        }
+    })
 }

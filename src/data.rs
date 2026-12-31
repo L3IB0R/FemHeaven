@@ -301,6 +301,7 @@ impl Progreso {
             id: self.id,
             fuente: self.fuente,
             tags: self.titulo.clone(),
+            titulo: self.titulo.clone(),
             score: 0,
             thumb: self.thumb.clone(),
             view: self.url.clone(),
