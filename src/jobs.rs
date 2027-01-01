@@ -121,6 +121,14 @@ pub enum ViewJob {
     },
 }
 
+/// Foto de la galería del teléfono ya miniada para el selector de avatar.
+#[derive(Clone, Debug)]
+pub struct FotoGaleria {
+    pub id: i64,
+    /// Ruta de la miniatura en la caché de la app (vacía si falló).
+    pub ruta: String,
+}
+
 pub enum Msg {
     Posts {
         gen_id: u64,
@@ -229,10 +237,19 @@ pub enum Msg {
         fuente: Source,
         msg: String,
     },
-    /// zenity devolvió una ruta elegida por la usuaria.
+    /// zenity devolvió una ruta elegida por la usuaria (o la foto de la
+    /// galería del teléfono ya copiada a la caché).
     Avatar {
         path: String,
     },
+    /// Fotos de la galería del teléfono listas para el selector de avatar.
+    FotosGaleria(Vec<FotoGaleria>),
+    /// Copias de seguridad encontradas en Descargas/FemHeaven.
+    Copias(Vec<crate::backup::Copia>),
+    /// Resultado de exportar la copia (ruta visible o error).
+    CopiaExportada(Result<String, String>),
+    /// Resultado de importar la copia (reemplaza todo lo actual).
+    CopiaImportada(Result<(), String>),
     /// Resultado de exportar una favorita (mensaje para la barra de estado).
     Export {
         msg: String,

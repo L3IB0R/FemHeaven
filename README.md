@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.10.0)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.11.0)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -362,6 +362,28 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       miniatura borrosa. El salto de la tira se mantiene fijo mientras
       llegan las imágenes y abrir una tarjeta usa su **id**, no su
       posición (si el listado se refresca, abre el contenido correcto)
+- [x] M47 — v0.11.0: **lavado de cara completo en Android** y arreglos.
+      Hojas modales de verdad (Filtrar, ajustes, opciones, ficha E-Hentai,
+      avatar y copias): cortina oscura detrás y tocar fuera cierra, sin
+      «filtro negro». Los filtros se aplican al instante y relanzan
+      Feed/Buscar (contenido, orden, fuente, puntuación mínima, excluir
+      tags, Solo HD, Restablecer); «Mejor valorado» real en boorus y
+      desactivado con nota en E-Hentai. Inicio arranca en el Feed con tus
+      ajustes y la búsqueda se pide al entrar en Buscar. Nuevo origen
+      **Video**: solo vídeos de Danbooru, Xbooru, e621 y Yande.re (fuera
+      E-Hentai y Safebooru), con placeholder propio y filtros de vídeo
+      (puntuación mínima, solo HD ≥ 1280, excluir tags). Orígenes
+      rediseñados en píldoras con icono vectorial y hoja «Fuente por
+      defecto» con descripción y círculo de selección. Paginación `‹ pág
+      N ›` + campo `Ir a…`, favoritas ordenadas por más reciente, avatar
+      desde la galería del teléfono (con permiso) o tus favoritas —anillo
+      y chapita de cámara— y fila «Foto de perfil». Copias de seguridad
+      en Perfil → Datos: exportar `.zip` en `Descargas/FemHeaven/` (perfil,
+      favoritas, imágenes, avatar, colecciones, lecturas e historial) e
+      importar con confirmación que reemplaza todo y recarga al instante.
+      Repaso visual: splash con logo vectorial, visor con iconos
+      vectoriales (pausa/play/silencio/reintentar), pastilla de carga,
+      estados vacíos y bienvenida sin emojis en Android
 - [x] M46 — v0.10.0: **lavado de cara visual en Android** (estilo
       Pinterest, con los colores de siempre). Pantalla completa inmersiva
       de borde a borde —barras del sistema ocultas y respeto al corte de

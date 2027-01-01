@@ -1,6 +1,6 @@
 [package]
 name = "femheaven"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 description = "Galería de imágenes NSFW para Linux y Android: boorus, E-Hentai, vídeos y feed personal"
 license = "MIT"
@@ -39,6 +39,7 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "links",
     "glow",
 ] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.37.0", default-features = false, features = [
@@ -78,6 +79,14 @@ target_sdk_version = 34
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
+
+# Leer la galería de fotos del teléfono para el avatar (selector in-app).
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_IMAGES"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_EXTERNAL_STORAGE"
+max_sdk_version = 32
 
 # La firma del APK se configura solo en tu copia local (ver README):
 # el keystore y su contraseña nunca se versionan.

@@ -205,6 +205,8 @@ pub struct Perfil {
     /// Búsqueda avanzada (filtrado en cliente).
     pub min_score: i64,
     pub ocultar_videos: bool,
+    /// En el origen «Video»: solo vídeos de al menos 1280 px de ancho.
+    pub solo_hd: bool,
     pub excluir: String,
     /// El bloque de filtros/búsqueda de la barra superior está plegado.
     pub filtros_ocultos: bool,
@@ -236,6 +238,7 @@ impl Default for Perfil {
             celda: 190.0,
             min_score: 0,
             ocultar_videos: false,
+            solo_hd: false,
             excluir: String::new(),
             filtros_ocultos: false,
             idioma: String::new(),

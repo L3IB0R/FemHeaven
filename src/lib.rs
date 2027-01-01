@@ -6,6 +6,7 @@
 //! `android-activity`.
 
 pub mod app;
+pub mod backup;
 pub mod booru;
 pub mod data;
 pub mod jobs;

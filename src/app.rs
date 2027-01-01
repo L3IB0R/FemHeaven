@@ -688,6 +688,15 @@ impl FemApp {
         app.rebuild_fav_posts();
         app.load_avatar_texture();
         app.ensure_fav_thumbs();
+        #[cfg(target_os = "android")]
+        {
+            // El móvil abre en Inicio (Feed): la pestaña interna tiene que
+            // ser Feed y lanzar el feed con los ajustes guardados. La
+            // búsqueda se pide al entrar en Buscar.
+            app.tab = Tab::Feed;
+            app.start_feed();
+        }
+        #[cfg(not(target_os = "android"))]
         app.start_search(0);
         app
     }
@@ -775,7 +784,7 @@ impl FemApp {
         if tags.is_empty() {
             self.feed_posts.clear();
             self.busy = false;
-            self.status = "tu feed está vacío — añade categorías en Perfil → Tu feed".into();
+            self.status = "tu feed está vacío — añade categorías en Perfil, sección Tu feed".into();
             return;
         }
         self.feed_gen = self.live_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -822,7 +831,7 @@ impl FemApp {
     fn filtrar_avanzada(&self, posts: Vec<Post>) -> Vec<Post> {
         let p = &self.store.perfil;
         let excluir: Vec<&str> = p.excluir.split_whitespace().collect();
-        if p.min_score <= 0 && excluir.is_empty() && !p.ocultar_videos {
+        if p.min_score <= 0 && excluir.is_empty() && !p.ocultar_videos && !p.solo_hd {
             return posts;
         }
         posts
@@ -832,6 +841,9 @@ impl FemApp {
                     return false;
                 }
                 if p.ocultar_videos && post.is_video {
+                    return false;
+                }
+                if p.solo_hd && post.is_video && post.width < 1280 {
                     return false;
                 }
                 if !excluir.is_empty() && post.tags.split_whitespace().any(|t| excluir.contains(&t))
@@ -1402,9 +1414,44 @@ impl FemApp {
                     self.status = format!("no pude guardar la favorita: {msg}");
                 }
                 Msg::Avatar { path } => match self.save_avatar_from(&path) {
-                    Ok(()) => self.status = "foto de perfil guardada".into(),
+                    Ok(()) => {
+                        #[cfg(target_os = "android")]
+                        {
+                            self.movil.avatar_hoja = false;
+                        }
+                        self.status = "foto de perfil guardada".into();
+                    }
                     Err(e) => self.status = format!("avatar: {e:#}"),
                 },
+                #[cfg(target_os = "android")]
+                Msg::FotosGaleria(fotos) => {
+                    self.movil.fotos_galeria =
+                        fotos.into_iter().map(movil::FotoUI::nueva).collect();
+                    self.movil.fotos_cargando = false;
+                }
+                #[cfg(target_os = "android")]
+                Msg::Copias(lista) => {
+                    self.movil.copias = Some(lista);
+                }
+                #[cfg(target_os = "android")]
+                Msg::CopiaExportada(res) => {
+                    self.movil.copia_ocupado = false;
+                    self.status = match res {
+                        Ok(ruta) => format!("copia exportada: {ruta}"),
+                        Err(e) => format!("no pude exportar la copia: {e}"),
+                    };
+                }
+                #[cfg(target_os = "android")]
+                Msg::CopiaImportada(res) => {
+                    self.movil.copia_ocupado = false;
+                    match res {
+                        Ok(()) => {
+                            self.movil_recargar_todo();
+                            self.status = "copia importada: todo restaurado".into();
+                        }
+                        Err(e) => self.status = format!("no pude importar la copia: {e}"),
+                    }
+                }
                 Msg::Export { msg } => {
                     if msg.starts_with("exportada: ") {
                         self.store.perfil.stats.exportadas += 1;
@@ -1463,7 +1510,12 @@ impl FemApp {
     }
 
     fn rebuild_fav_posts(&mut self) {
-        self.fav_posts = self.store.favoritas.iter().map(favorita_to_post).collect();
+        // Más reciente arriba y más antigua abajo (por fecha, y a igualdad
+        // de fecha la que se añadió después va primero).
+        let mut favs: Vec<(usize, &crate::data::Favorita)> =
+            self.store.favoritas.iter().enumerate().collect();
+        favs.sort_by(|a, b| b.1.fecha.cmp(&a.1.fecha).then(b.0.cmp(&a.0)));
+        self.fav_posts = favs.into_iter().map(|(_, f)| favorita_to_post(f)).collect();
         // El visor de favoritas se regula con su propia lista: si al quitar
         // una se queda sin sitio, se cierra. En las demás pestañas `view_idx`
         // apunta a OTRA lista (los posts de la galería), así que no toca.
@@ -1920,21 +1972,6 @@ impl FemApp {
         let texto = Color32::from_rgb(242, 240, 248);
         let apagado = Color32::from_rgb(162, 158, 178);
 
-        // Fondo: tocar fuera de la tarjeta cierra.
-        let fondo = egui::Area::new(egui::Id::unique("fh_ehvista_fondo"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pantalla.left_top())
-            .constrain(false)
-            .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(rect, 0.0, Color32::from_black_alpha(165));
-                resp.clicked()
-            });
-        if fondo.inner {
-            cerrar = true;
-        }
-
         // En Android se presenta como hoja inferior de borde a borde; en
         // escritorio sigue siendo una tarjeta centrada.
         #[cfg(target_os = "android")]
@@ -1985,14 +2022,13 @@ impl FemApp {
         } else {
             (Align2::CENTER_CENTER, Vec2::new(0.0, -8.0))
         };
-        egui::Window::new("vista_eh")
-            .id(egui::Id::unique("fh_ehvista"))
-            .anchor(ancla.0, ancla.1)
-            .order(egui::Order::Foreground)
-            .resizable(false)
-            .collapsible(false)
-            .title_bar(false)
-            .movable(false)
+        // Modal de una sola capa: la cortina queda detrás de la hoja y
+        // nunca la tapa ni se come los toques.
+        let area_modal =
+            egui::Modal::default_area(egui::Id::unique("fh_ehvista")).anchor(ancla.0, ancla.1);
+        let modal = egui::Modal::new(egui::Id::unique("fh_ehvista"))
+            .area(area_modal)
+            .backdrop_color(Color32::from_black_alpha(165))
             .frame(marco)
             .show(ctx, |ui| {
                 ui.set_width(ancho);
@@ -2370,6 +2406,9 @@ impl FemApp {
                     abrir_inicio = true;
                 }
             });
+        if modal.backdrop_response.clicked() {
+            cerrar = true;
+        }
 
         if let Some(q) = buscar {
             self.buscar_en_eh(q);
@@ -3832,7 +3871,7 @@ impl FemApp {
                 if self.busy {
                     "cargando tu feed…"
                 } else {
-                    "tu feed está vacío — añade categorías en Perfil → Tu feed"
+                    "tu feed está vacío — añade categorías en Perfil, sección Tu feed"
                 }
             } else if self.tab == Tab::Favoritas {
                 "aún no tienes favoritas — pulsa F sobre cualquier imagen"
@@ -4626,6 +4665,60 @@ impl FemApp {
             ((accent.b() as f32 * pulse) as u8).max(30),
         );
         let c = area.center();
+        // Logo vectorial: una flor de cinco pétalos con halo (sin emojis,
+        // que en Android no hay fuente de color y se veían como cuadros).
+        #[cfg(target_os = "android")]
+        {
+            let p = ui.painter();
+            let logo = c + Vec2::new(0.0, -78.0);
+            let alfa =
+                |col: Color32, a: u8| Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a);
+            p.circle_filled(logo, 54.0, alfa(glow, 22));
+            p.circle_filled(logo, 42.0, alfa(glow, 30));
+            let petalo = |centro: Pos2, dir: Vec2, rx: f32, ry: f32, color: Color32| {
+                let perp = Vec2::new(-dir.y, dir.x);
+                let mut pts = Vec::with_capacity(28);
+                for i in 0..28 {
+                    let t = i as f32 / 28.0 * std::f32::consts::TAU;
+                    pts.push(centro + dir * (ry * t.cos()) + perp * (rx * t.sin()));
+                }
+                p.add(egui::Shape::convex_polygon(
+                    pts,
+                    color,
+                    Stroke::new(1.0, alfa(glow, 110)),
+                ));
+            };
+            for i in 0..5 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 5.0;
+                let dir = Vec2::new(a.cos(), a.sin());
+                petalo(
+                    logo + dir * 20.0,
+                    dir,
+                    13.0,
+                    21.0,
+                    accent.gamma_multiply(0.82),
+                );
+            }
+            for i in 0..5 {
+                let a =
+                    -std::f32::consts::FRAC_PI_2 + (i as f32 + 0.5) * std::f32::consts::TAU / 5.0;
+                let dir = Vec2::new(a.cos(), a.sin());
+                petalo(
+                    logo + dir * 9.0,
+                    dir,
+                    8.0,
+                    14.0,
+                    Color32::from_rgba_unmultiplied(255, 250, 255, 232),
+                );
+            }
+            p.circle_filled(logo, 7.0, accent);
+            p.circle_filled(
+                logo + Vec2::new(-2.2, -2.2),
+                2.6,
+                Color32::from_white_alpha(225),
+            );
+        }
+        #[cfg(not(target_os = "android"))]
         ui.painter().text(
             c + Vec2::new(0.0, -66.0),
             Align2::CENTER_CENTER,
@@ -4684,10 +4777,14 @@ impl FemApp {
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("🌸 Bienvenida a FemHeaven")
-                                .size(44.0)
-                                .strong()
-                                .color(accent),
+                            RichText::new(if cfg!(target_os = "android") {
+                                "Bienvenida a FemHeaven"
+                            } else {
+                                "🌸 Bienvenida a FemHeaven"
+                            })
+                            .size(44.0)
+                            .strong()
+                            .color(accent),
                         );
                         ui.add_space(10.0);
                         ui.label(
@@ -4728,8 +4825,15 @@ impl FemApp {
                     ui.horizontal_centered(|ui| {
                         if self.ob_step > 0 {
                             let b = ui.add(
-                                egui::Button::new(RichText::new("← atrás").size(18.0))
-                                    .min_size(Vec2::new(150.0, 48.0)),
+                                egui::Button::new(
+                                    RichText::new(if cfg!(target_os = "android") {
+                                        "Atrás"
+                                    } else {
+                                        "← atrás"
+                                    })
+                                    .size(18.0),
+                                )
+                                .min_size(Vec2::new(150.0, 48.0)),
                             );
                             if b.clicked() {
                                 self.ob_step -= 1;
@@ -4737,10 +4841,17 @@ impl FemApp {
                         }
                         if self.ob_step < 2 {
                             let b = ui.add(
-                                egui::Button::new(RichText::new("siguiente →").size(18.0))
-                                    .min_size(Vec2::new(240.0, 48.0))
-                                    .fill(accent)
-                                    .stroke(Stroke::new(1.5, Color32::WHITE)),
+                                egui::Button::new(
+                                    RichText::new(if cfg!(target_os = "android") {
+                                        "Siguiente"
+                                    } else {
+                                        "siguiente →"
+                                    })
+                                    .size(18.0),
+                                )
+                                .min_size(Vec2::new(240.0, 48.0))
+                                .fill(accent)
+                                .stroke(Stroke::new(1.5, Color32::WHITE)),
                             );
                             if b.clicked() {
                                 self.ob_step += 1;
@@ -4748,7 +4859,12 @@ impl FemApp {
                         } else {
                             let b = ui.add(
                                 egui::Button::new(
-                                    RichText::new("entrar a FemHeaven 🌸").size(19.0),
+                                    RichText::new(if cfg!(target_os = "android") {
+                                        "Entrar a FemHeaven"
+                                    } else {
+                                        "entrar a FemHeaven 🌸"
+                                    })
+                                    .size(19.0),
                                 )
                                 .min_size(Vec2::new(320.0, 52.0))
                                 .fill(accent)
@@ -4770,10 +4886,13 @@ impl FemApp {
             ui.label(RichText::new("¿qué te gusta ver?").size(30.0).strong());
             ui.add_space(8.0);
             ui.label(
-                RichText::new(
+                RichText::new(if cfg!(target_os = "android") {
                     "elige las categorías que te llamen la atención — lo elegido NO limita \
-                     lo que puedes buscar; luego lo cambias en Perfil → Tu feed",
-                )
+                     lo que puedes buscar; luego lo cambias en Perfil, Tu feed"
+                } else {
+                    "elige las categorías que te llamen la atención — lo elegido NO limita \
+                     lo que puedes buscar; luego lo cambias en Perfil → Tu feed"
+                })
                 .size(16.0)
                 .weak(),
             );
@@ -4803,13 +4922,37 @@ impl FemApp {
                     },
                     StrokeKind::Outside,
                 );
-                ui.painter().text(
-                    rect.center() + Vec2::new(0.0, -14.0),
-                    Align2::CENTER_CENTER,
-                    emoji,
-                    FontId::proportional(30.0),
-                    Color32::WHITE,
-                );
+                if cfg!(target_os = "android") {
+                    // Sin fuente de emojis en Android: inicial de la categoría
+                    // dentro de un círculo de acento.
+                    let centro = rect.center() + Vec2::new(0.0, -14.0);
+                    let alfa = if sel { 90 } else { 40 };
+                    ui.painter().circle_filled(
+                        centro,
+                        19.0,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alfa),
+                    );
+                    let inicial = label
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_default();
+                    ui.painter().text(
+                        centro,
+                        Align2::CENTER_CENTER,
+                        inicial,
+                        FontId::proportional(22.0),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().text(
+                        rect.center() + Vec2::new(0.0, -14.0),
+                        Align2::CENTER_CENTER,
+                        emoji,
+                        FontId::proportional(30.0),
+                        Color32::WHITE,
+                    );
+                }
                 ui.painter().text(
                     rect.center() + Vec2::new(0.0, 24.0),
                     Align2::CENTER_CENTER,
@@ -4822,13 +4965,22 @@ impl FemApp {
                     },
                 );
                 if sel {
-                    ui.painter().text(
-                        rect.right_top() + Vec2::new(-10.0, 6.0),
-                        Align2::RIGHT_TOP,
-                        "✓",
-                        FontId::proportional(18.0),
-                        accent,
-                    );
+                    if cfg!(target_os = "android") {
+                        let c = rect.right_top() + Vec2::new(-22.0, 22.0);
+                        let st = Stroke::new(2.0, accent);
+                        ui.painter()
+                            .line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(-1.5, 3.5)], st);
+                        ui.painter()
+                            .line_segment([c + Vec2::new(-1.5, 3.5), c + Vec2::new(5.0, -4.0)], st);
+                    } else {
+                        ui.painter().text(
+                            rect.right_top() + Vec2::new(-10.0, 6.0),
+                            Align2::RIGHT_TOP,
+                            "✓",
+                            FontId::proportional(18.0),
+                            accent,
+                        );
+                    }
                 }
                 let resp = resp.on_hover_text(format!("tag: {tag}"));
                 if resp.clicked() {
@@ -4881,9 +5033,13 @@ impl FemApp {
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("lo puedes cambiar luego en Perfil → Tema y ajustes")
-                    .size(16.0)
-                    .weak(),
+                RichText::new(if cfg!(target_os = "android") {
+                    "lo puedes cambiar luego en Perfil, Tema y ajustes"
+                } else {
+                    "lo puedes cambiar luego en Perfil → Tema y ajustes"
+                })
+                .size(16.0)
+                .weak(),
             );
         });
         ui.add_space(26.0);
@@ -4900,13 +5056,25 @@ impl FemApp {
                 if sel {
                     ui.painter()
                         .circle_stroke(c, 44.0, Stroke::new(3.0, Color32::WHITE));
-                    ui.painter().text(
-                        c,
-                        Align2::CENTER_CENTER,
-                        "✓",
-                        FontId::proportional(26.0),
-                        Color32::WHITE,
-                    );
+                    if cfg!(target_os = "android") {
+                        let st = Stroke::new(4.0, Color32::WHITE);
+                        ui.painter().line_segment(
+                            [c + Vec2::new(-13.0, 0.0), c + Vec2::new(-4.0, 9.0)],
+                            st,
+                        );
+                        ui.painter().line_segment(
+                            [c + Vec2::new(-4.0, 9.0), c + Vec2::new(14.0, -10.0)],
+                            st,
+                        );
+                    } else {
+                        ui.painter().text(
+                            c,
+                            Align2::CENTER_CENTER,
+                            "✓",
+                            FontId::proportional(26.0),
+                            Color32::WHITE,
+                        );
+                    }
                 }
                 ui.painter().text(
                     rect.left_top() + Vec2::new(56.0, 102.0),
@@ -5047,9 +5215,19 @@ impl FemApp {
         self.store.perfil.bienvenida_hecha = true;
         self.store.save_perfil();
         self.fase = Fase::Normal;
-        self.tab = Tab::Galeria;
-        self.start_search(0);
-        self.status = "bienvenida — a gozar, cielo 🌸".into();
+        #[cfg(target_os = "android")]
+        {
+            self.movil.sec = movil::Sec::Feed;
+            self.tab = Tab::Feed;
+            self.start_feed();
+            self.status = "bienvenida — a gozar, cielo".into();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.tab = Tab::Galeria;
+            self.start_search(0);
+            self.status = "bienvenida — a gozar, cielo 🌸".into();
+        }
     }
 
     // ---------- perfil ----------

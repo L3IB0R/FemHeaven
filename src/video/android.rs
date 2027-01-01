@@ -5,7 +5,7 @@
 //! (textura OES de OpenGL). El fotograma se pinta dentro de egui con un
 //! `PaintCallback` de glow, así el vídeo queda incrustado en el visor.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,7 @@ struct GlVideo {
     tex: glow::Texture,
     program: glow::Program,
     vao: glow::VertexArray,
+    #[allow(dead_code)]
     vbo: glow::Buffer,
     surface_texture: jni::objects::GlobalRef,
     surface: jni::objects::GlobalRef,
@@ -562,7 +563,7 @@ fn asegurar_gl(gl: &glow::Context, comp: &Compartido, playing: bool, muted: bool
 
 fn crear_gl(
     gl: &glow::Context,
-    archivo: &PathBuf,
+    archivo: &Path,
     playing: bool,
     muted: bool,
     comp: &Compartido,
@@ -716,7 +717,7 @@ void main() {
 
 fn crear_media_player(
     tex_name: i32,
-    archivo: &PathBuf,
+    archivo: &Path,
     playing: bool,
     muted: bool,
 ) -> Result<(

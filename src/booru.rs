@@ -27,6 +27,10 @@ pub enum Source {
     /// Las 5 fuentes a la vez, mezcladas en redonda (no consulta un booru
     /// concreto: `fetch` la descompone).
     Todas,
+    /// Solo vídeos, de los boorus que alojan vídeo (Danbooru, Xbooru,
+    /// e621 y Yande.re), mezclados en redonda. E-Hentai y Safebooru no
+    /// tienen vídeos y quedan fuera.
+    Video,
 }
 
 impl Source {
@@ -38,10 +42,21 @@ impl Source {
         Source::Yande,
     ];
 
+    /// Boorus consultados por el origen «Video» (cada uno con su tag de
+    /// vídeo y el filtro `is_video` en cliente).
+    pub const VIDEO: [Source; 4] = [
+        Source::Danbooru,
+        Source::Xbooru,
+        Source::E621,
+        Source::Yande,
+    ];
+
     /// Lo que ofrece el selector de fuentes («todas» primero).
-    /// E-Hentai va aparte de «todas»: esa opción es solo los 5 boorus.
-    pub const EN_COMBO: [Source; 7] = [
+    /// E-Hentai y «Video» van aparte de «todas»: esa opción es solo los 5
+    /// boorus.
+    pub const EN_COMBO: [Source; 8] = [
         Source::Todas,
+        Source::Video,
         Source::EHentai,
         Source::Danbooru,
         Source::Xbooru,
@@ -49,6 +64,18 @@ impl Source {
         Source::E621,
         Source::Yande,
     ];
+
+    /// Tag que restringe la búsqueda a vídeos dentro de cada booru (se
+    /// combina en cliente con `is_video` para no colar ni una imagen).
+    fn tag_video(self) -> &'static str {
+        match self {
+            Source::Danbooru | Source::Xbooru | Source::Yande => "video",
+            // e621 no tiene `type:video`; `animated` incluye vídeos y gifs
+            // (los gifs caen con el filtro `is_video`).
+            Source::E621 => "animated",
+            _ => "",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -59,6 +86,7 @@ impl Source {
             Source::E621 => "e621",
             Source::EHentai => "E-Hentai",
             Source::Todas => "todas",
+            Source::Video => "Video",
         }
     }
 
@@ -94,13 +122,18 @@ impl Source {
                  Las flechas → ← recorren sus páginas y al terminar salta\n\
                  a la siguiente galería. Elige idioma con el combo de al lado."
             }
+            Source::Video => {
+                "solo vídeos: reúne los de Danbooru, Xbooru, e621 y Yande.re\n\
+                 (E-Hentai y Safebooru no alojan vídeos).\n\
+                 Busca por tags o filtra por puntuación o calidad."
+            }
         }
     }
 
     fn endpoint(self, tags: &str, page: usize, rating: Rating, sort: Sort) -> String {
-        // Ni «todas» ni E-Hentai tienen URL propia en este camino:
-        // `fetch` las descompone antes.
-        if matches!(self, Source::Todas | Source::EHentai) {
+        // Ni «todas», E-Hentai ni «Video» tienen URL propia en este
+        // camino: `fetch` los descompone antes.
+        if matches!(self, Source::Todas | Source::EHentai | Source::Video) {
             return String::new();
         }
         let mut partes: Vec<&str> = tags.split_whitespace().collect();
@@ -143,7 +176,7 @@ impl Source {
                 page + 1
             ),
             // Inalcanzable: el principio de `endpoint` ya lo devuelve vacío.
-            Source::Todas | Source::EHentai => String::new(),
+            Source::Todas | Source::EHentai | Source::Video => String::new(),
         }
     }
 }
@@ -225,6 +258,9 @@ pub fn fetch(
     if source == Source::EHentai {
         return fetch_ehentai(agent, tags, page, rating);
     }
+    if source == Source::Video {
+        return fetch_videos(agent, tags, page, rating, sort);
+    }
     let url = source.endpoint(tags, page, rating, sort);
     let resp = agent
         .get(&url)
@@ -280,6 +316,44 @@ fn fetch_todas(
     });
     if buckets.is_empty() {
         anyhow::bail!("ninguna fuente respondió ({tags})");
+    }
+    Ok(mezcla_redonda(buckets))
+}
+
+/// Solo vídeos: consulta en paralelo los boorus que alojan vídeo con su
+/// tag de vídeo, se queda únicamente con los que son vídeo de verdad
+/// (`is_video`) y los mezcla en redonda como «todas».
+fn fetch_videos(
+    agent: &ureq::Agent,
+    tags: &str,
+    page: usize,
+    rating: Rating,
+    sort: Sort,
+) -> Result<Vec<Post>> {
+    let buckets: Vec<Vec<Post>> = std::thread::scope(|s| {
+        let handles: Vec<_> = Source::VIDEO
+            .iter()
+            .map(|&f| {
+                let agent = agent.clone();
+                let etiqueta = f.tag_video();
+                let consulta = if tags.trim().is_empty() {
+                    etiqueta.to_string()
+                } else {
+                    format!("{} {}", tags.trim(), etiqueta)
+                };
+                s.spawn(move || {
+                    fetch(&agent, f, &consulta, page, rating, sort)
+                        .map(|posts| posts.into_iter().filter(|p| p.is_video).collect::<Vec<_>>())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().and_then(Result::ok))
+            .collect()
+    });
+    if buckets.is_empty() {
+        anyhow::bail!("ninguna fuente de vídeo respondió ({tags})");
     }
     Ok(mezcla_redonda(buckets))
 }
@@ -909,8 +983,8 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
                 duration > 0.0 || matches!(ext.as_str(), "webm" | "mp4" | "avi" | "swf"),
             )
         }
-        // Inalcanzable: `fetch` descompone «todas» y E-Hentai antes.
-        Source::Todas | Source::EHentai => return None,
+        // Inalcanzable: `fetch` descompone «todas», E-Hentai y «Video» antes.
+        Source::Todas | Source::EHentai | Source::Video => return None,
     };
     if view.is_empty() {
         return None;
@@ -986,10 +1060,15 @@ mod tests {
     /// base (y «todas»), solo los 5 boorus.
     #[test]
     fn combo_con_todas_y_all_sin_todas() {
-        assert_eq!(Source::EN_COMBO.len(), 7);
+        assert_eq!(Source::EN_COMBO.len(), 8);
         assert_eq!(Source::EN_COMBO[0], Source::Todas);
         assert_eq!(Source::ALL.len(), 5);
         assert!(!Source::ALL.contains(&Source::Todas));
+        assert!(!Source::ALL.contains(&Source::Video));
+        assert!(Source::EN_COMBO.contains(&Source::Video));
+        assert!(!Source::VIDEO.contains(&Source::EHentai));
+        assert!(!Source::VIDEO.contains(&Source::Safebooru));
+        assert!(Source::VIDEO.contains(&Source::Yande));
         // Etiquetas y ayuda sin textos vacíos.
         for s in Source::EN_COMBO {
             assert!(!s.label().is_empty());

@@ -381,20 +381,25 @@ pub fn abrir_video(url: &str) -> Result<()> {
     abrir_enlace(url, "video/*")
 }
 
-/// Clase Java auxiliar (compilada a dex) que aplica la pantalla inmersiva
-/// en el hilo de interfaz de Android. Se incrusta en el binario y se carga
-/// con `DexClassLoader` la primera vez.
-const INMERSIVO_DEX: &[u8] = include_bytes!("../android/inmersivo.dex");
+/// Clases Java auxiliares (compiladas a dex) para la pantalla inmersiva,
+/// la galería de fotos y las copias en Descargas. Se incrustan en el
+/// binario y se cargan con `DexClassLoader` la primera vez.
+const AUXILIAR_DEX: &[u8] = include_bytes!("../android/auxiliar.dex");
 
-/// Carga (si hace falta) la clase `Inmersivo` y devuelve su `JClass`.
-fn clase_inmersivo(env: &mut JNIEnv, actividad: &JObject) -> Result<jni::objects::JClass<'static>> {
+/// Carga (si hace falta) la clase indicada del dex auxiliar y devuelve su
+/// `JClass` (referencia local en el hilo actual).
+fn cargar_clase(
+    env: &mut JNIEnv,
+    actividad: &JObject,
+    nombre: &str,
+) -> Result<jni::objects::JClass<'static>> {
     let dir = crate::paths::cache_root();
     let _ = std::fs::create_dir_all(&dir);
-    let dex = dir.join("inmersivo.dex");
+    let dex = dir.join("auxiliar.dex");
     let opt = dir.join("dex");
     let _ = std::fs::create_dir_all(&opt);
-    if std::fs::metadata(&dex).map(|m| m.len()).unwrap_or(0) != INMERSIVO_DEX.len() as u64 {
-        std::fs::write(&dex, INMERSIVO_DEX)?;
+    if std::fs::metadata(&dex).map(|m| m.len()).unwrap_or(0) != AUXILIAR_DEX.len() as u64 {
+        std::fs::write(&dex, AUXILIAR_DEX)?;
     }
     let padre = env
         .call_method(
@@ -417,7 +422,7 @@ fn clase_inmersivo(env: &mut JNIEnv, actividad: &JObject) -> Result<jni::objects
             JValue::Object(&padre),
         ],
     )?;
-    let nombre = env.new_string("com.akaomi.femheaven.Inmersivo")?;
+    let nombre = env.new_string(nombre)?;
     let clase = env
         .call_method(
             &cargador,
@@ -430,21 +435,51 @@ fn clase_inmersivo(env: &mut JNIEnv, actividad: &JObject) -> Result<jni::objects
     Ok(unsafe { jni::objects::JClass::from_raw(clase.into_raw()) })
 }
 
+/// Devuelve la clase auxiliar `com.akaomi.femheaven.<nombre>` como
+/// referencia global cacheada (válida en cualquier hilo).
+fn clase_global(
+    env: &mut JNIEnv,
+    actividad: &JObject,
+    nombre: &str,
+) -> Result<jni::objects::JClass<'static>> {
+    let clase = cargar_clase(env, actividad, &format!("com.akaomi.femheaven.{nombre}"))?;
+    let global = env.new_global_ref(&clase)?;
+    let raw = global.as_raw();
+    std::mem::forget(global);
+    Ok(unsafe { jni::objects::JClass::from_raw(raw.cast()) })
+}
+
+static CLASE_INMERSIVO: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static CLASE_PUENTE: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn clase_puente<'a>(
+    env: &mut JNIEnv<'a>,
+    actividad: &JObject,
+) -> Result<jni::objects::JClass<'static>> {
+    let mut ptr = CLASE_PUENTE.load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        let clase = clase_global(env, actividad, "Puente")?;
+        ptr = clase.as_raw().cast();
+        CLASE_PUENTE.store(ptr, std::sync::atomic::Ordering::Release);
+    }
+    Ok(unsafe { jni::objects::JClass::from_raw(ptr.cast()) })
+}
+
 /// Pone la app a pantalla completa inmersiva (sin barra de estado ni de
 /// navegación) y devuelve el alto del corte de cámara superior en unidades
 /// lógicas (dp), o `None` mientras Android aún no lo ha calculado.
 pub fn pantalla_inmersiva() -> Result<Option<f32>> {
     con_actividad(|env, actividad| {
         // La clase se carga una vez con el cargador de la app.
-        static CLASE: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
-            std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-        let mut ptr = CLASE.load(std::sync::atomic::Ordering::Acquire);
+        let mut ptr = CLASE_INMERSIVO.load(std::sync::atomic::Ordering::Acquire);
         if ptr.is_null() {
-            let local = clase_inmersivo(env, actividad)?;
+            let local = cargar_clase(env, actividad, "com.akaomi.femheaven.Inmersivo")?;
             let global = env.new_global_ref(&local)?;
             let raw = global.as_raw();
             std::mem::forget(global);
-            CLASE.store(raw.cast(), std::sync::atomic::Ordering::Release);
+            CLASE_INMERSIVO.store(raw.cast(), std::sync::atomic::Ordering::Release);
             ptr = raw.cast();
         }
         // SAFETY: `ptr` es una referencia global viva mientras viva la app.
@@ -480,4 +515,242 @@ pub fn pantalla_inmersiva() -> Result<Option<f32>> {
             Ok(Some(corte))
         }
     })
+}
+
+// ----------------------------------------------------------------------
+// Galería de fotos del teléfono (selector de avatar)
+// ----------------------------------------------------------------------
+
+/// ¿Ya dio la usuaria permiso para leer sus fotos?
+pub fn tiene_permiso_fotos() -> bool {
+    con_actividad(|env, actividad| {
+        let clase = clase_puente(env, actividad)?;
+        Ok(env
+            .call_static_method(
+                &clase,
+                "tienePermisoFotos",
+                "(Landroid/app/Activity;)Z",
+                &[JValue::Object(actividad)],
+            )?
+            .z()?)
+    })
+    .unwrap_or(false)
+}
+
+/// Pide el permiso de fotos (el diálogo del sistema sale en el hilo de
+/// interfaz; el resultado se comprueba volviendo a llamar a
+/// `tiene_permiso_fotos`).
+pub fn pedir_permiso_fotos() -> Result<()> {
+    con_actividad(|env, actividad| {
+        let clase = clase_puente(env, actividad)?;
+        env.call_static_method(
+            &clase,
+            "pedirPermisoFotos",
+            "(Landroid/app/Activity;)V",
+            &[JValue::Object(actividad)],
+        )?;
+        Ok(())
+    })
+}
+
+/// IDs de las fotos más recientes de la galería (hasta `max`).
+pub fn fotos_galeria(max: usize) -> Vec<i64> {
+    let res = con_actividad(|env, actividad| {
+        let clase = clase_puente(env, actividad)?;
+        let arr = env
+            .call_static_method(
+                &clase,
+                "fotos",
+                "(Landroid/app/Activity;I)[J",
+                &[JValue::Object(actividad), JValue::Int(max as i32)],
+            )?
+            .l()?;
+        if arr.is_null() {
+            return Ok(Vec::new());
+        }
+        let arr = jni::objects::JLongArray::from(arr);
+        let n = env.get_array_length(&arr)? as usize;
+        let mut buf = vec![0i64; n];
+        if n > 0 {
+            env.get_long_array_region(&arr, 0, &mut buf)?;
+        }
+        Ok(buf)
+    });
+    res.unwrap_or_default()
+}
+
+/// Crea la miniatura de la foto `id` en `destino` (JPEG cuadrado).
+pub fn miniatura_foto(id: i64, tam: u32, destino: &str) -> bool {
+    let destino = destino.to_string();
+    con_actividad(move |env, actividad| {
+        let clase = clase_puente(env, actividad)?;
+        let ruta = env.new_string(&destino)?;
+        let ok = env
+            .call_static_method(
+                &clase,
+                "miniatura",
+                "(Landroid/app/Activity;JILjava/lang/String;)Z",
+                &[
+                    JValue::Object(actividad),
+                    JValue::Long(id),
+                    JValue::Int(tam as i32),
+                    JValue::Object(&ruta),
+                ],
+            )?
+            .z()?;
+        Ok(ok)
+    })
+    .unwrap_or(false)
+}
+
+/// Copia la foto `id` (original) al archivo `destino`.
+pub fn copiar_foto(id: i64, destino: &str) -> bool {
+    let destino = destino.to_string();
+    con_actividad(move |env, actividad| {
+        let clase = clase_puente(env, actividad)?;
+        let ruta = env.new_string(&destino)?;
+        let ok = env
+            .call_static_method(
+                &clase,
+                "copiarFoto",
+                "(Landroid/app/Activity;JLjava/lang/String;)Z",
+                &[
+                    JValue::Object(actividad),
+                    JValue::Long(id),
+                    JValue::Object(&ruta),
+                ],
+            )?
+            .z()?;
+        Ok(ok)
+    })
+    .unwrap_or(false)
+}
+
+/// Lista las fotos de la galería del teléfono generando (o reutilizando)
+/// sus miniaturas cuadradas en la caché. Pensado para llamarse fuera del
+/// hilo de interfaz.
+pub fn listar_fotos_galeria(max: usize) -> Vec<crate::jobs::FotoGaleria> {
+    let dir = crate::paths::cache_root().join("avatar_fotos");
+    let _ = std::fs::create_dir_all(&dir);
+    let ids = fotos_galeria(max);
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let ruta = dir.join(format!("{id}.jpg"));
+        let ya = std::fs::metadata(&ruta)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        let ok = ya || miniatura_foto(id, 320, &ruta.to_string_lossy());
+        out.push(crate::jobs::FotoGaleria {
+            id,
+            ruta: if ok {
+                ruta.to_string_lossy().to_string()
+            } else {
+                String::new()
+            },
+        });
+    }
+    out
+}
+
+// ----------------------------------------------------------------------
+// Copias de seguridad en Descargas/FemHeaven
+// ----------------------------------------------------------------------
+
+/// Guarda un archivo en `Descargas/FemHeaven` (MediaStore Downloads) y
+/// devuelve la ruta visible («Descargas/FemHeaven/<nombre>»).
+pub fn guardar_descarga(nombre: &str, datos: &[u8], mime: &str) -> Result<String> {
+    let nombre = nombre.to_string();
+    let mime = mime.to_string();
+    let datos = datos.to_vec();
+    con_actividad(move |env, actividad| {
+        let clase = clase_puente(env, actividad)?;
+        let n = env.new_string(&nombre)?;
+        let m = env.new_string(&mime)?;
+        let bytes = env.byte_array_from_slice(&datos)?;
+        let res = env
+            .call_static_method(
+                &clase,
+                "guardarDescarga",
+                "(Landroid/app/Activity;Ljava/lang/String;[BLjava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(actividad),
+                    JValue::Object(&n),
+                    JValue::Object(&bytes),
+                    JValue::Object(&m),
+                ],
+            )?
+            .l()?;
+        let res: JString = res.into();
+        let res = String::from(env.get_string(&res)?);
+        if res.is_empty() {
+            Ok(format!("Descargas/FemHeaven/{nombre}"))
+        } else {
+            bail!(res)
+        }
+    })
+}
+
+/// Copias de seguridad disponibles en Descargas/FemHeaven:
+/// (id de MediaStore, nombre del archivo, fecha unix).
+pub fn listar_copias() -> Vec<(i64, String, i64)> {
+    let res = con_actividad(|env, actividad| {
+        let clase = clase_puente(env, actividad)?;
+        let arr = env
+            .call_static_method(
+                &clase,
+                "listarCopias",
+                "(Landroid/app/Activity;)[Ljava/lang/String;",
+                &[JValue::Object(actividad)],
+            )?
+            .l()?;
+        let mut out = Vec::new();
+        if arr.is_null() {
+            return Ok(out);
+        }
+        let arr = jni::objects::JObjectArray::from(arr);
+        let n = env.get_array_length(&arr)?;
+        for i in 0..n {
+            let obj = env.get_object_array_element(&arr, i)?;
+            if obj.is_null() {
+                continue;
+            }
+            let texto: JString = obj.into();
+            let texto = String::from(env.get_string(&texto)?);
+            let mut partes = texto.splitn(3, '\t');
+            let id = partes.next().and_then(|v| v.parse::<i64>().ok());
+            let nombre = partes.next().map(str::to_string);
+            let fecha = partes
+                .next()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            if let (Some(id), Some(nombre)) = (id, nombre) {
+                out.push((id, nombre, fecha));
+            }
+        }
+        Ok(out)
+    });
+    res.unwrap_or_default()
+}
+
+/// Copia la descarga `id` de MediaStore al archivo `destino` (caché).
+pub fn leer_descarga(id: i64, destino: &str) -> bool {
+    let destino = destino.to_string();
+    con_actividad(move |env, actividad| {
+        let clase = clase_puente(env, actividad)?;
+        let ruta = env.new_string(&destino)?;
+        let ok = env
+            .call_static_method(
+                &clase,
+                "leerDescarga",
+                "(Landroid/app/Activity;JLjava/lang/String;)Z",
+                &[
+                    JValue::Object(actividad),
+                    JValue::Long(id),
+                    JValue::Object(&ruta),
+                ],
+            )?
+            .z()?;
+        Ok(ok)
+    })
+    .unwrap_or(false)
 }
