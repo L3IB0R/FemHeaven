@@ -130,8 +130,14 @@ pub struct Movil {
     pub copia_ocupado: bool,
     /// Animación breve de «guardado» (check).
     pub aviso_guardado_hasta: Option<Instant>,
-    /// Salto de página compacto abierto.
-    pub salto_pagina: bool,
+    /// Hoja para elegir el origen (fuente) desde la cabecera.
+    pub origen_hoja: bool,
+    /// Hoja para elegir una búsqueda reciente desde la cabecera.
+    pub recientes_hoja: bool,
+    /// Hoja modal para saltar a una página concreta.
+    pub pagina_hoja: bool,
+    /// Pide enfocar el campo de página al abrir su hoja.
+    pub pagina_foco: bool,
 }
 
 /// Foto de la galería del teléfono tal como la pinta el selector de avatar.
@@ -187,7 +193,10 @@ impl Default for Movil {
             copia_confirmar: None,
             copia_ocupado: false,
             aviso_guardado_hasta: None,
-            salto_pagina: false,
+            origen_hoja: false,
+            recientes_hoja: false,
+            pagina_hoja: false,
+            pagina_foco: false,
         }
     }
 }
@@ -414,6 +423,7 @@ enum Icono {
     Ok,
     Info,
     X,
+    Reloj,
 }
 
 /// Dibuja un icono de línea sencillo y coherente con el resto de la app.
@@ -609,6 +619,10 @@ fn pintar_icono(p: &egui::Painter, c: Pos2, tam: f32, ic: Icono, color: Color32,
         Icono::X => {
             p.line_segment([pt(-5.2, -5.2), pt(5.2, 5.2)], st);
             p.line_segment([pt(5.2, -5.2), pt(-5.2, 5.2)], st);
+        }
+        Icono::Reloj => {
+            p.circle_stroke(c, 7.8 * s, st);
+            linea(&[(0.0, -4.4), (0.0, 0.4), (3.2, 2.4)]);
         }
     }
 }
@@ -824,83 +838,100 @@ fn campo_pildora(
     r
 }
 
-/// Salto de página compacto: «Ir a [ nº ] ›». Siempre visible en la fila del
-/// paginador para aprovechar el hueco de la izquierda.
-fn campo_salto_mini(ui: &mut egui::Ui, texto: &mut String, accent: Color32, enfocar: bool) -> bool {
-    let h = 36.0;
-    let w = 136.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+/// Pequeña flecha hacia abajo para los botones que abren una hoja.
+fn pintar_chevron_abajo(p: &egui::Painter, c: Pos2, color: Color32) {
+    let st = Stroke::new(1.6, color);
+    p.line_segment(
+        [Pos2::new(c.x - 4.5, c.y - 2.2), Pos2::new(c.x, c.y + 2.4)],
+        st,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + 4.5, c.y - 2.2), Pos2::new(c.x, c.y + 2.4)],
+        st,
+    );
+}
+
+/// Botón píldora de la cabecera que abre una hoja: icono + etiqueta +
+/// flechita abajo. Para orígenes pinta el icono propio de la fuente.
+fn boton_selector(
+    ui: &mut egui::Ui,
+    ancho: f32,
+    etiqueta: &str,
+    ic: Icono,
+    origen: Option<Source>,
+    color_ic: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ancho, 42.0), Sense::click());
     let p = ui.painter();
-    p.rect_filled(rect, 18.0, SUPERFICIE_2);
+    let relleno = if resp.is_pointer_button_down_on() {
+        SUPERFICIE
+    } else if resp.hovered() {
+        Color32::from_rgb(48, 45, 62)
+    } else {
+        SUPERFICIE_2
+    };
+    p.rect_filled(rect, 21.0, relleno);
     p.rect_stroke(
         rect,
-        18.0,
+        21.0,
         Stroke::new(1.0, LINEA),
         egui::StrokeKind::Inside,
     );
-    p.text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "Ir a",
-        FontId::proportional(12.0),
-        APAGADO,
-    );
-    let campo = Rect::from_min_size(
-        Pos2::new(rect.left() + 40.0, rect.center().y - 12.0),
-        Vec2::new(46.0, 24.0),
-    );
-    p.rect_filled(campo, 8.0, con_alfa(SUPERFICIE, 220));
-    let go = Rect::from_center_size(
-        Pos2::new(rect.right() - 18.0, rect.center().y),
-        Vec2::splat(26.0),
-    );
-    let resp_go = ui.interact(go, Id::unique("fh_salto_go"), Sense::click());
-    let bg = if resp_go.hovered() {
-        accent
+    let centro_ic = Pos2::new(rect.left() + 22.0, rect.center().y);
+    if let Some(s) = origen {
+        pintar_icono_origen(p, centro_ic, 17.0, s, color_ic, 1.7);
     } else {
-        con_alfa(accent, 175)
-    };
-    p.circle_filled(go.center(), 13.0, bg);
+        pintar_icono(p, centro_ic, 17.0, ic, color_ic, 1.7);
+    }
+    p.text(
+        Pos2::new(rect.left() + 42.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        etiqueta,
+        FontId::proportional(14.5),
+        TEXTO,
+    );
+    pintar_chevron_abajo(p, Pos2::new(rect.right() - 16.0, rect.center().y), APAGADO);
+    resp
+}
+
+/// Fila de una búsqueda reciente en su hoja: lupa, texto y flechita.
+fn fila_reciente(ui: &mut egui::Ui, texto: &str) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, 12.0, Color32::from_white_alpha(7));
+    }
     pintar_icono(
         p,
-        go.center() + Vec2::new(1.0, 0.0),
-        14.0,
+        Pos2::new(rect.left() + 18.0, rect.center().y),
+        16.0,
+        Icono::Lupa,
+        APAGADO,
+        1.7,
+    );
+    p.text(
+        Pos2::new(rect.left() + 42.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        texto,
+        FontId::proportional(15.0),
+        TEXTO,
+    );
+    pintar_icono(
+        p,
+        Pos2::new(rect.right() - 16.0, rect.center().y),
+        13.0,
         Icono::Siguiente,
-        Color32::from_rgb(18, 15, 24),
-        1.8,
+        APAGADO,
+        1.7,
     );
-    let mut enter = false;
-    let mut resp_edit = None;
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(campo.shrink2(Vec2::new(4.0, 2.0)))
-            .layout(egui::Layout::left_to_right(Align::Center)),
-        |ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(texto)
-                    .frame(egui::Frame::NONE)
-                    .hint_text("nº")
-                    .font(FontId::proportional(13.0))
-                    .desired_width(38.0),
-            );
-            resp_edit = Some(r);
-        },
-    );
-    if let Some(r) = resp_edit {
-        if enfocar {
-            r.request_focus();
-        }
-        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            enter = true;
-        }
-    }
-    resp_go.clicked() || enter
+    resp
 }
 
 #[derive(Clone, Copy, Debug)]
 enum PagerAccion {
     Ir(usize),
-    ToggleSalto,
+    AbrirSalto,
 }
 
 /// Píldora paginadora «‹ pág N ›». Las flechas cambian de página y el
@@ -957,12 +988,25 @@ fn pager_pildora(
     } else {
         con_alfa(APAGADO, 90)
     };
+    let color_txt = if r_centro.hovered() { TEXTO } else { accent };
+    let fuente = FontId::proportional(13.5);
+    let ancho_txt = p
+        .layout_no_wrap(texto.clone(), fuente.clone(), color_txt)
+        .size()
+        .x;
+    let grupo_w = ancho_txt + 12.0;
+    let x0 = centro.center().x - grupo_w * 0.5;
     p.text(
-        centro.center(),
-        Align2::CENTER_CENTER,
+        Pos2::new(x0, centro.center().y),
+        Align2::LEFT_CENTER,
         &texto,
-        FontId::proportional(13.5),
-        if r_centro.hovered() { TEXTO } else { accent },
+        fuente,
+        color_txt,
+    );
+    pintar_chevron_abajo(
+        p,
+        Pos2::new(x0 + ancho_txt + 7.0, centro.center().y),
+        color_txt,
     );
     pintar_icono(p, izq.center(), 15.0, Icono::Atras, color_izq, 1.8);
     pintar_icono(p, der.center(), 15.0, Icono::Siguiente, color_der, 1.8);
@@ -973,7 +1017,7 @@ fn pager_pildora(
         return Some(PagerAccion::Ir(page + 1));
     }
     if r_centro.clicked() {
-        return Some(PagerAccion::ToggleSalto);
+        return Some(PagerAccion::AbrirSalto);
     }
     None
 }
@@ -1148,50 +1192,6 @@ fn pintar_icono_origen(
         _ => Icono::Imagen,
     };
     pintar_icono(p, c, tam, ic, color, grosor);
-}
-
-/// Píldora de origen (selector de fuente): icono + nombre, activa en
-/// acento con halo; el resto en superficie con borde fino.
-fn origen_chip(ui: &mut egui::Ui, s: Source, activo: bool, accent: Color32) -> egui::Response {
-    let color_texto = if activo {
-        Color32::from_rgb(18, 15, 24)
-    } else {
-        Color32::from_rgb(222, 218, 236)
-    };
-    let galley = ui.painter().layout_no_wrap(
-        s.label().to_owned(),
-        FontId::proportional(14.0),
-        color_texto,
-    );
-    let ancho = galley.size().x + 46.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ancho, 40.0), Sense::click());
-    let p = ui.painter();
-    if activo {
-        p.rect_filled(rect.expand(2.0), 22.0, con_alfa(accent, 42));
-        p.rect_filled(rect, 20.0, accent);
-    } else {
-        p.rect_filled(rect, 20.0, SUPERFICIE_2);
-        p.rect_stroke(
-            rect,
-            20.0,
-            Stroke::new(1.0, LINEA),
-            egui::StrokeKind::Inside,
-        );
-    }
-    pintar_icono_origen(
-        p,
-        Pos2::new(rect.left() + 20.0, rect.center().y),
-        16.0,
-        s,
-        color_texto,
-        1.7,
-    );
-    p.galley(
-        Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        color_texto,
-    );
-    resp
 }
 
 /// Fila de origen en la hoja de «Fuente por defecto»: insignia redonda con
@@ -1396,9 +1396,8 @@ impl FemApp {
         let safe = self.movil.safe_top;
         ui.painter().rect_filled(full, 0.0, self.bg);
 
-        // La cabecera (buscador + chips de origen envueltos) tiene una
-        // altura variable según el ancho de pantalla: se mide primero y el
-        // contenido empieza siempre justo debajo, sin solaparse.
+        // La cabecera (buscador y botones de origen/recientes) se mide
+        // primero y el contenido empieza siempre justo debajo, sin solapes.
         let mut cab_h = safe + 8.0;
         if matches!(self.movil.sec, Sec::Feed | Sec::Buscar) {
             let con_busqueda = self.movil.sec == Sec::Buscar;
@@ -1429,6 +1428,9 @@ impl FemApp {
         if self.movil.filtros {
             self.movil_filtros_hoja(ui.ctx());
         }
+        self.movil_origen_hoja(ui.ctx());
+        self.movil_recientes_hoja(ui.ctx());
+        self.movil_pagina_hoja(ui.ctx());
         self.movil_avatar_hoja(ui.ctx());
         self.movil_copias_hoja(ui.ctx());
 
@@ -1542,6 +1544,9 @@ impl FemApp {
         self.movil.hoja = None;
         self.movil.ajuste = None;
         self.movil.filtros = false;
+        self.movil.origen_hoja = false;
+        self.movil.recientes_hoja = false;
+        self.movil.pagina_hoja = false;
         self.eh_vista = None;
         self.movil.sec = sec;
         match sec {
@@ -1600,6 +1605,9 @@ impl FemApp {
         self.movil.hoja = None;
         self.movil.ajuste = None;
         self.movil.filtros = false;
+        self.movil.origen_hoja = false;
+        self.movil.recientes_hoja = false;
+        self.movil.pagina_hoja = false;
         self.movil.avatar_hoja = false;
         self.movil.copias_hoja = false;
         self.movil.copia_confirmar = None;
@@ -1644,6 +1652,18 @@ impl FemApp {
         }
         if self.movil.filtros {
             self.movil.filtros = false;
+            return;
+        }
+        if self.movil.origen_hoja {
+            self.movil.origen_hoja = false;
+            return;
+        }
+        if self.movil.recientes_hoja {
+            self.movil.recientes_hoja = false;
+            return;
+        }
+        if self.movil.pagina_hoja {
+            self.movil.pagina_hoja = false;
             return;
         }
         if self.movil.hoja.take().is_some() {
@@ -1723,23 +1743,50 @@ impl FemApp {
                     ui.add_space(2.0);
                 }
 
-                // Chips de fuente (en filas, sin scroll horizontal que robe el gesto).
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    for s in Source::EN_COMBO {
-                        if origen_chip(ui, s, self.store.perfil.fuente == s, accent).clicked()
-                            && self.store.perfil.fuente != s
+                // Un solo botón para el origen (abre la hoja de fuentes) y,
+                // en Buscar, otro para las búsquedas recientes. La cabecera
+                // queda ligera y deja respirar al contenido.
+                let fuente = self.store.perfil.fuente;
+                let ancho_total = ui.available_width();
+                if con_busqueda {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let disp = (ancho_total - 10.0).max(200.0);
+                        let ancho_origen = (disp * 0.56).clamp(120.0, (disp - 96.0).max(120.0));
+                        let ancho_rec = (disp - ancho_origen).max(90.0);
+                        if boton_selector(
+                            ui,
+                            ancho_origen,
+                            fuente.label(),
+                            Icono::Imagen,
+                            Some(fuente),
+                            accent,
+                        )
+                        .clicked()
                         {
-                            self.store.perfil.fuente = s;
-                            self.store.save_perfil();
-                            if self.movil.sec == Sec::Feed {
-                                self.start_feed();
-                            } else {
-                                self.user_search(0);
-                            }
+                            self.movil.origen_hoja = true;
                         }
+                        if boton_selector(ui, ancho_rec, "Recientes", Icono::Reloj, None, APAGADO)
+                            .clicked()
+                        {
+                            self.movil.recientes_hoja = true;
+                        }
+                    });
+                } else {
+                    let ancho_origen = (ancho_total * 0.58).clamp(150.0, 230.0);
+                    if boton_selector(
+                        ui,
+                        ancho_origen,
+                        fuente.label(),
+                        Icono::Imagen,
+                        Some(fuente),
+                        accent,
+                    )
+                    .clicked()
+                    {
+                        self.movil.origen_hoja = true;
                     }
-                });
+                }
                 ui.add_space(4.0);
             });
     }
@@ -2265,23 +2312,6 @@ impl FemApp {
         let accent = self.accent;
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let enfocar = std::mem::take(&mut self.movil.salto_pagina);
-            let ir_salto = campo_salto_mini(ui, &mut self.page_jump, accent, enfocar);
-            // Solo dígitos en el salto.
-            let digitos: String = self
-                .page_jump
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .take(4)
-                .collect();
-            if digitos != self.page_jump {
-                self.page_jump = digitos;
-            }
-            if ir_salto {
-                self.ir_a_pagina_escrita();
-            }
-
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let puede_mas = self.store.perfil.fuente != Source::EHentai || self.eh_hay_mas;
                 if let Some(acc) = pager_pildora(ui, self.page, puede_mas, accent) {
@@ -2289,31 +2319,289 @@ impl FemApp {
                         PagerAccion::Ir(p) => {
                             self.user_search(p);
                         }
-                        PagerAccion::ToggleSalto => {
-                            // `pág N` enfoca el salto compacto de la izquierda.
-                            self.movil.salto_pagina = true;
+                        PagerAccion::AbrirSalto => {
+                            // `pág N` abre la hoja para saltar a otra página.
+                            self.page_jump.clear();
+                            self.movil.pagina_hoja = true;
+                            self.movil.pagina_foco = true;
                         }
                     }
                 }
             });
         });
-        // Historial reciente (envuelto, sin scroll horizontal que atasque).
-        if !self.store.historial.is_empty() {
-            ui.add_space(8.0);
-            let historial = self.store.historial.clone();
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                ui.label(RichText::new("Recientes").size(12.5).color(APAGADO));
-                for h in historial.iter().take(10) {
-                    if chip(ui, h, false, accent).clicked() {
-                        self.tags = h.clone();
-                        self.user_search(0);
-                    }
-                }
-            });
-        }
         ui.add_space(10.0);
         self.movil_grid(ui, Modo::Buscar);
+    }
+
+    // ------------------------------------------------------------------
+    // Hojas de la cabecera: origen, recientes y salto de página
+    // ------------------------------------------------------------------
+
+    /// Hoja inferior para elegir el origen desde el botón de la cabecera.
+    fn movil_origen_hoja(&mut self, ctx: &egui::Context) {
+        if !self.movil.origen_hoja {
+            return;
+        }
+        let accent = self.accent;
+        let pantalla = ctx.content_rect();
+        let ancho = (pantalla.width() - 36.0).max(240.0);
+        let alto_lista = (pantalla.height() * 0.56).max(220.0);
+        let mut cerrar = false;
+        let mut elegido: Option<Source> = None;
+        let (_r, fuera) = modal_hoja(
+            ctx,
+            Id::unique("fh_origen_hoja"),
+            ancho,
+            (Align2::CENTER_BOTTOM, Vec2::ZERO),
+            true,
+            |ui| {
+                asa(ui);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Origen").size(22.0).strong().color(TEXTO));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        if boton_icono_redondo(
+                            ui,
+                            r,
+                            Id::unique("fh_origen_x"),
+                            Icono::Cerrar,
+                            SUPERFICIE_2,
+                            Stroke::new(1.0, LINEA),
+                            TEXTO,
+                        ) {
+                            cerrar = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("Elige de dónde ver el contenido")
+                        .size(12.5)
+                        .color(APAGADO),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("fh_origen_lista")
+                    .max_height(alto_lista)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for s in Source::EN_COMBO {
+                            if fila_origen(ui, s, self.store.perfil.fuente == s, accent).clicked() {
+                                elegido = Some(s);
+                            }
+                        }
+                    });
+            },
+        );
+        if fuera {
+            cerrar = true;
+        }
+        if let Some(s) = elegido {
+            if self.store.perfil.fuente != s {
+                self.store.perfil.fuente = s;
+                self.store.save_perfil();
+                self.movil_aplicar_filtros();
+            }
+            cerrar = true;
+        }
+        if cerrar {
+            self.movil.origen_hoja = false;
+        }
+    }
+
+    /// Hoja inferior para elegir una búsqueda reciente.
+    fn movil_recientes_hoja(&mut self, ctx: &egui::Context) {
+        if !self.movil.recientes_hoja {
+            return;
+        }
+        let pantalla = ctx.content_rect();
+        let ancho = (pantalla.width() - 36.0).max(240.0);
+        let alto_lista = (pantalla.height() * 0.56).max(220.0);
+        let historial = self.store.historial.clone();
+        let mut cerrar = false;
+        let mut elegido: Option<String> = None;
+        let (_r, fuera) = modal_hoja(
+            ctx,
+            Id::unique("fh_recientes_hoja"),
+            ancho,
+            (Align2::CENTER_BOTTOM, Vec2::ZERO),
+            true,
+            |ui| {
+                asa(ui);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Recientes").size(22.0).strong().color(TEXTO));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        if boton_icono_redondo(
+                            ui,
+                            r,
+                            Id::unique("fh_recientes_x"),
+                            Icono::Cerrar,
+                            SUPERFICIE_2,
+                            Stroke::new(1.0, LINEA),
+                            TEXTO,
+                        ) {
+                            cerrar = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("Toca una búsqueda para repetirla")
+                        .size(12.5)
+                        .color(APAGADO),
+                );
+                ui.add_space(4.0);
+                if historial.is_empty() {
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new("Aún no hay búsquedas recientes.")
+                            .size(14.5)
+                            .color(APAGADO),
+                    );
+                    ui.add_space(14.0);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("fh_recientes_lista")
+                        .max_height(alto_lista)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            for h in &historial {
+                                if fila_reciente(ui, h).clicked() {
+                                    elegido = Some(h.clone());
+                                }
+                            }
+                        });
+                }
+            },
+        );
+        if fuera {
+            cerrar = true;
+        }
+        if let Some(h) = elegido {
+            self.tags = h;
+            self.user_search(0);
+            cerrar = true;
+        }
+        if cerrar {
+            self.movil.recientes_hoja = false;
+        }
+    }
+
+    /// Hoja modal para escribir una página y saltar directamente a ella.
+    fn movil_pagina_hoja(&mut self, ctx: &egui::Context) {
+        if !self.movil.pagina_hoja {
+            return;
+        }
+        let accent = self.accent;
+        let pantalla = ctx.content_rect();
+        let ancho = (pantalla.width() - 36.0).max(240.0);
+        let teclado = ctx.egui_wants_keyboard_input();
+        let ancla = if teclado {
+            (
+                Align2::CENTER_TOP,
+                Vec2::new(0.0, self.movil.safe_top + 10.0),
+            )
+        } else {
+            (Align2::CENTER_BOTTOM, Vec2::ZERO)
+        };
+        let mut cerrar = false;
+        let mut ir = false;
+        let mut enfocar = std::mem::take(&mut self.movil.pagina_foco);
+        let pagina_actual = self.page + 1;
+        let (_r, fuera) = modal_hoja(
+            ctx,
+            Id::unique("fh_pagina_hoja"),
+            ancho,
+            ancla,
+            !teclado,
+            |ui| {
+                asa(ui);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Ir a página")
+                            .size(22.0)
+                            .strong()
+                            .color(TEXTO),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        if boton_icono_redondo(
+                            ui,
+                            r,
+                            Id::unique("fh_pagina_x"),
+                            Icono::Cerrar,
+                            SUPERFICIE_2,
+                            Stroke::new(1.0, LINEA),
+                            TEXTO,
+                        ) {
+                            cerrar = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(format!("Ahora estás en la página {pagina_actual}."))
+                        .size(12.5)
+                        .color(APAGADO),
+                );
+                ui.add_space(10.0);
+                let campo_w = ui.available_width();
+                let campo = campo_pildora(
+                    ui,
+                    &mut self.page_jump,
+                    "Número de página",
+                    campo_w,
+                    52.0,
+                    19.0,
+                );
+                if enfocar {
+                    campo.request_focus();
+                    enfocar = false;
+                }
+                // Solo dígitos y como mucho cuatro cifras.
+                let digitos: String = self
+                    .page_jump
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .take(4)
+                    .collect();
+                if digitos != self.page_jump {
+                    self.page_jump = digitos;
+                }
+                if campo.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    ir = true;
+                }
+                ui.add_space(12.0);
+                if ui
+                    .add_sized(
+                        Vec2::new(ui.available_width(), 48.0),
+                        boton_p("Ir a la página", EstiloBoton::Primario, accent),
+                    )
+                    .clicked()
+                {
+                    ir = true;
+                }
+            },
+        );
+        if fuera {
+            cerrar = true;
+        }
+        if ir {
+            let texto = std::mem::take(&mut self.page_jump);
+            match texto.trim().parse::<usize>() {
+                Ok(n) if n >= 1 => {
+                    self.saltar_pagina(n);
+                    cerrar = true;
+                }
+                _ => {
+                    self.status = "escribe un número de página (1, 2, 3…)".into();
+                    self.movil.pagina_foco = true;
+                }
+            }
+        }
+        if cerrar {
+            self.movil.pagina_hoja = false;
+        }
     }
 
     /// Vuelve a lanzar la carga de la sección actual tras cambiar filtros

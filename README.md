@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.12.2)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.13.0)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -397,6 +397,13 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       escritorio no cambia la interfaz (la ficha E-Hentai mantiene su
       tarjeta centrada)
 - [x] M48 — v0.12.0: **pulido de fluidez y avisos en Android**.
+- [x] M51 — v0.13.0: **cabecera ligera en Home y Buscar (Android)**.
+  En lugar de mostrar todos los chips de orígenes y todo el historial, la
+  cabecera tiene un botón de **Origen** (muestra la fuente actual y abre
+  una hoja para elegir otra) y, en Buscar, un botón de **Recientes** (abre
+  una hoja con las últimas búsquedas). El salto de página ya no ocupa
+  sitio: se toca «pág N» en el paginador y se abre una hoja para escribir
+  la página, dejando las flechas de anterior/siguiente siempre a mano.
 - [x] M50 — v0.12.2: **cabecera de Home y Buscar arreglada (Android)**.
   La franja superior (buscador, chips de orígenes e historial) ahora mide
   su altura real y el contenido empieza justo debajo: se acabó el
