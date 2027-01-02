@@ -805,24 +805,20 @@ fn campo_pildora(
         Pos2::new(rect.left() + 16.0, rect.top()),
         Pos2::new(rect.right() - 16.0, rect.bottom()),
     );
-    let mut resp = None;
-    ui.scope_builder(
+    // Hijo manual: `scope_builder` adelantaría el cursor del padre y el
+    // botón siguiente se montaría encima de la píldora.
+    let mut hijo = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(edit_rect)
             .layout(egui::Layout::left_to_right(Align::Center)),
-        |ui| {
-            resp = Some(
-                ui.add(
-                    egui::TextEdit::singleline(texto)
-                        .frame(egui::Frame::NONE)
-                        .hint_text(hint)
-                        .font(FontId::proportional(tam))
-                        .desired_width(edit_rect.width()),
-                ),
-            );
-        },
     );
-    let r = resp.expect("el campo siempre se pinta");
+    let r = hijo.add(
+        egui::TextEdit::singleline(texto)
+            .frame(egui::Frame::NONE)
+            .hint_text(hint)
+            .font(FontId::proportional(tam))
+            .desired_width(edit_rect.width()),
+    );
     if ui.input(|i| i.pointer.any_click()) && ui.rect_contains_pointer(rect) {
         r.request_focus();
     }
@@ -854,24 +850,21 @@ fn campo_busqueda_pildora(
         Pos2::new(rect.left() + 16.0, rect.top()),
         Pos2::new(rect.right() - der, rect.bottom()),
     );
-    let mut resp = None;
-    ui.scope_builder(
+    // Hijo manual (como en `campo_pildora`): así el cursor del padre no
+    // retrocede y la «×» no queda tapada por el botón de buscar.
+    let mut hijo = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(edit_rect)
             .layout(egui::Layout::left_to_right(Align::Center)),
-        |ui| {
-            resp = Some(
-                ui.add(
-                    egui::TextEdit::singleline(texto)
-                        .frame(egui::Frame::NONE)
-                        .hint_text(hint)
-                        .font(FontId::proportional(tam))
-                        .desired_width(edit_rect.width()),
-                ),
-            );
-        },
     );
-    let r = resp.expect("el campo siempre se pinta");
+    let r = hijo.add(
+        egui::TextEdit::singleline(texto)
+            .frame(egui::Frame::NONE)
+            .hint_text(hint)
+            .font(FontId::proportional(tam))
+            .desired_width(edit_rect.width())
+            .id(Id::new("fh_buscar_campo")),
+    );
     let mut limpiar = false;
     if tiene_texto {
         let xr = Rect::from_center_size(
