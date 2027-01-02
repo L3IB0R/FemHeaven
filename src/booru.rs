@@ -877,11 +877,21 @@ fn num_of(v: &Value, k: &str) -> i64 {
     v.get(k).and_then(Value::as_i64).unwrap_or(0)
 }
 
-fn is_video_url(u: &str) -> bool {
-    let low = u.to_ascii_lowercase();
-    [".webm", ".mp4", ".avi", ".mov", ".swf", ".zip"]
+/// ¿La URL apunta a un vídeo que Android (MediaPlayer) puede reproducir?
+/// Solo formatos reales y sin query/fragment: fuera .avi/.swf/.zip/.mov y
+/// miniaturas jpg/png que a veces venían marcadas como vídeo.
+fn es_video_reproducible(u: &str) -> bool {
+    let limpia = u
+        .split('#')
+        .next()
+        .unwrap_or(u)
+        .split('?')
+        .next()
+        .unwrap_or(u)
+        .to_ascii_lowercase();
+    [".mp4", ".webm", ".m4v"]
         .iter()
-        .any(|e| low.ends_with(e))
+        .any(|e| limpia.ends_with(e))
 }
 
 /// e621 trae los tags como lista de strings en vez de cadena.
@@ -913,8 +923,18 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
             };
             let tags = {
                 let t = str_of(it, "tag_string");
-                if t.is_empty() { str_of(it, "tags") } else { t }
+                if t.is_empty() {
+                    str_of(it, "tags")
+                } else {
+                    t
+                }
             };
+            let media = if !file.is_empty() {
+                file.as_str()
+            } else {
+                view.as_str()
+            };
+            let es_vid = es_video_reproducible(media);
             (
                 thumb,
                 view,
@@ -923,14 +943,25 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
                 num_of(it, "height") as u32,
                 num_of(it, "score"),
                 tags,
-                is_video_url(&str_of(it, "file_url")),
+                es_vid,
             )
         }
         Source::Danbooru => {
             let full = str_of(it, "file_url");
             let large = str_of(it, "large_file_url");
-            let view = if full.is_empty() { large } else { full.clone() };
+            let view = if full.is_empty() {
+                large.clone()
+            } else {
+                full.clone()
+            };
             let ext = str_of(it, "file_ext");
+            let media = if !full.is_empty() {
+                full.as_str()
+            } else {
+                view.as_str()
+            };
+            let ext_ok = matches!(ext.as_str(), "webm" | "mp4" | "m4v");
+            let es_vid = ext_ok || es_video_reproducible(media);
             (
                 str_of(it, "preview_file_url"),
                 view,
@@ -939,7 +970,7 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
                 num_of(it, "image_height") as u32,
                 num_of(it, "score"),
                 str_of(it, "tag_string"),
-                matches!(ext.as_str(), "webm" | "mp4" | "avi" | "swf"),
+                es_vid,
             )
         }
         Source::E621 => {
@@ -962,16 +993,21 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
                     jpg
                 } else {
                     let webp = str_of(sample, "webp");
-                    if webp.is_empty() { full.clone() } else { webp }
+                    if webp.is_empty() {
+                        full.clone()
+                    } else {
+                        webp
+                    }
                 }
             };
             let meta = files.get("meta")?;
             let ext = str_of(meta, "ext");
-            let duration = meta.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
             let score = it
                 .pointer("/stats/score/total")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
+            let ext_ok = matches!(ext.as_str(), "webm" | "mp4" | "m4v");
+            let es_vid = ext_ok || es_video_reproducible(&full);
             (
                 thumb,
                 view,
@@ -980,7 +1016,7 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
                 num_of(original, "height") as u32,
                 score,
                 tags_listed(it),
-                duration > 0.0 || matches!(ext.as_str(), "webm" | "mp4" | "avi" | "swf"),
+                es_vid,
             )
         }
         // Inalcanzable: `fetch` descompone «todas», E-Hentai y «Video» antes.

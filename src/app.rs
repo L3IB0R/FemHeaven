@@ -833,17 +833,35 @@ impl FemApp {
     fn filtrar_avanzada(&self, posts: Vec<Post>) -> Vec<Post> {
         let p = &self.store.perfil;
         let excluir: Vec<&str> = p.excluir.split_whitespace().collect();
-        if p.min_score <= 0 && excluir.is_empty() && !p.ocultar_videos && !p.solo_hd {
-            return posts;
-        }
         posts
             .into_iter()
             .filter(|post| {
                 if post.score < p.min_score {
                     return false;
                 }
-                if p.ocultar_videos && post.is_video {
-                    return false;
+                if post.is_video {
+                    if p.ocultar_videos {
+                        return false;
+                    }
+                    if p.es_video_fallido(post.fuente, post.id) {
+                        return false;
+                    }
+                    // Solo formatos reproducibles dentro de la app.
+                    let url = post.save_url();
+                    let limpia = url
+                        .split('#')
+                        .next()
+                        .unwrap_or(url)
+                        .split('?')
+                        .next()
+                        .unwrap_or(url)
+                        .to_ascii_lowercase();
+                    let ok = [".mp4", ".webm", ".m4v"]
+                        .iter()
+                        .any(|e| limpia.ends_with(e));
+                    if !ok {
+                        return false;
+                    }
                 }
                 if p.solo_hd && post.is_video && post.width < 1280 {
                     return false;

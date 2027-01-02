@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.12.0)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.12.1)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -397,6 +397,14 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       escritorio no cambia la interfaz (la ficha E-Hentai mantiene su
       tarjeta centrada)
 - [x] M48 — v0.12.0: **pulido de fluidez y avisos en Android**.
+- [x] M49 — v0.12.1: **paginación compacta, scroll fluido y solo vídeos reproducibles (Android)**.
+  Salto de página mini siempre visible a la izquierda de «‹ pág N ›»
+  (sin barra grande). Controles del vídeo reubicados sobre el dock de
+  acciones (sin pisarse). Home sin texto «Inicio» y cabecera más
+  compacta; chips/orígenes e historial envueltos (sin scroll horizontal
+  que atascara el gesto vertical) y cuadrícula virtualizada para más
+  fluidez. Vídeos filtrados a formatos reproducibles (mp4/webm/m4v) y
+  los que fallan se marcan para no volver a mostrarse.
       Inicio sin buscador (queda solo en Buscar) y con más aire entre el
       campo y la lupa. Carrusel de orígenes más suave. Toque largo más
       lento (900 ms, con margen de movimiento reducido) para no abrir la

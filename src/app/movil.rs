@@ -15,7 +15,6 @@ use super::{Fase, FemApp, Msg, Tab, Tex};
 use crate::booru::{Rating, Sort, Source};
 use crate::data::Lectura;
 
-const HDR_H: f32 = 112.0;
 /// Altura de la barra flotante inferior y su margen respecto al borde.
 const DOCK_H: f32 = 62.0;
 const DOCK_MARGEN: f32 = 12.0;
@@ -825,6 +824,79 @@ fn campo_pildora(
     r
 }
 
+/// Salto de página compacto: «Ir a [ nº ] ›». Siempre visible en la fila del
+/// paginador para aprovechar el hueco de la izquierda.
+fn campo_salto_mini(ui: &mut egui::Ui, texto: &mut String, accent: Color32, enfocar: bool) -> bool {
+    let h = 36.0;
+    let w = 136.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 18.0, SUPERFICIE_2);
+    p.rect_stroke(
+        rect,
+        18.0,
+        Stroke::new(1.0, LINEA),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Ir a",
+        FontId::proportional(12.0),
+        APAGADO,
+    );
+    let campo = Rect::from_min_size(
+        Pos2::new(rect.left() + 40.0, rect.center().y - 12.0),
+        Vec2::new(46.0, 24.0),
+    );
+    p.rect_filled(campo, 8.0, con_alfa(SUPERFICIE, 220));
+    let go = Rect::from_center_size(
+        Pos2::new(rect.right() - 18.0, rect.center().y),
+        Vec2::splat(26.0),
+    );
+    let resp_go = ui.interact(go, Id::unique("fh_salto_go"), Sense::click());
+    let bg = if resp_go.hovered() {
+        accent
+    } else {
+        con_alfa(accent, 175)
+    };
+    p.circle_filled(go.center(), 13.0, bg);
+    pintar_icono(
+        p,
+        go.center() + Vec2::new(1.0, 0.0),
+        14.0,
+        Icono::Siguiente,
+        Color32::from_rgb(18, 15, 24),
+        1.8,
+    );
+    let mut enter = false;
+    let mut resp_edit = None;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(campo.shrink2(Vec2::new(4.0, 2.0)))
+            .layout(egui::Layout::left_to_right(Align::Center)),
+        |ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(texto)
+                    .frame(egui::Frame::NONE)
+                    .hint_text("nº")
+                    .font(FontId::proportional(13.0))
+                    .desired_width(38.0),
+            );
+            resp_edit = Some(r);
+        },
+    );
+    if let Some(r) = resp_edit {
+        if enfocar {
+            r.request_focus();
+        }
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            enter = true;
+        }
+    }
+    resp_go.clicked() || enter
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PagerAccion {
     Ir(usize),
@@ -904,71 +976,6 @@ fn pager_pildora(
         return Some(PagerAccion::ToggleSalto);
     }
     None
-}
-
-/// Campo píldora con flechita redonda de acento dentro (para «ir a
-/// página»). Devuelve la respuesta del texto y si se pidió saltar.
-fn campo_ir_pagina(
-    ui: &mut egui::Ui,
-    texto: &mut String,
-    hint: &str,
-    ancho: f32,
-    accent: Color32,
-) -> (egui::Response, bool) {
-    let alto = 42.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ancho, alto), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, alto / 2.0, SUPERFICIE);
-    p.rect_stroke(
-        rect,
-        alto / 2.0,
-        Stroke::new(1.0, LINEA),
-        egui::StrokeKind::Inside,
-    );
-    let boton = Rect::from_center_size(
-        Pos2::new(rect.right() - 21.0, rect.center().y),
-        Vec2::splat(34.0),
-    );
-    let edit_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 16.0, rect.top()),
-        Pos2::new(boton.left() - 6.0, rect.bottom()),
-    );
-    let mut resp = None;
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(edit_rect)
-            .layout(egui::Layout::left_to_right(Align::Center)),
-        |ui| {
-            resp = Some(
-                ui.add(
-                    egui::TextEdit::singleline(texto)
-                        .frame(egui::Frame::NONE)
-                        .hint_text(hint)
-                        .font(FontId::proportional(14.0))
-                        .desired_width(edit_rect.width()),
-                ),
-            );
-        },
-    );
-    let r = resp.expect("campo ir");
-    let pos = ui.input(|i| i.pointer.interact_pos());
-    let clic = ui.input(|i| i.pointer.any_click());
-    if clic && ui.rect_contains_pointer(rect) && !pos.is_some_and(|q| boton.contains(q)) {
-        r.request_focus();
-    }
-    let p = ui.painter();
-    p.circle_filled(boton.center(), 15.0, accent);
-    pintar_icono(
-        p,
-        boton.center(),
-        15.0,
-        Icono::Siguiente,
-        Color32::from_rgb(18, 15, 24),
-        2.0,
-    );
-    let b = ui.interact(boton, Id::unique("fh_ir_boton"), Sense::click());
-    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-    (r, b.clicked() || enter)
 }
 
 fn chip(ui: &mut egui::Ui, texto: &str, activo: bool, accent: Color32) -> egui::Response {
@@ -1388,8 +1395,8 @@ impl FemApp {
         let full = ui.max_rect();
         let safe = self.movil.safe_top;
         let hdr_h = match self.movil.sec {
-            Sec::Buscar => HDR_H + safe,
-            Sec::Feed => 72.0 + safe,
+            Sec::Buscar => 164.0 + safe,
+            Sec::Feed => 108.0 + safe,
             _ => safe + 8.0,
         };
         let cab = Rect::from_min_max(full.left_top(), Pos2::new(full.right(), full.top() + hdr_h));
@@ -1711,34 +1718,26 @@ impl FemApp {
                     });
                     ui.add_space(10.0);
                 } else {
-                    ui.label(RichText::new("Inicio").size(22.0).strong().color(TEXTO));
-                    ui.add_space(8.0);
+                    ui.add_space(2.0);
                 }
 
-                // Chips de fuente deslizables, con inercia suave.
-                egui::ScrollArea::horizontal()
-                    .id_salt("chips_fuente")
-                    .auto_shrink([false, true])
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            for s in Source::EN_COMBO {
-                                if origen_chip(ui, s, self.store.perfil.fuente == s, accent)
-                                    .clicked()
-                                    && self.store.perfil.fuente != s
-                                {
-                                    self.store.perfil.fuente = s;
-                                    self.store.save_perfil();
-                                    if self.movil.sec == Sec::Feed {
-                                        self.start_feed();
-                                    } else {
-                                        self.user_search(0);
-                                    }
-                                }
+                // Chips de fuente (en filas, sin scroll horizontal que robe el gesto).
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    for s in Source::EN_COMBO {
+                        if origen_chip(ui, s, self.store.perfil.fuente == s, accent).clicked()
+                            && self.store.perfil.fuente != s
+                        {
+                            self.store.perfil.fuente = s;
+                            self.store.save_perfil();
+                            if self.movil.sec == Sec::Feed {
+                                self.start_feed();
+                            } else {
+                                self.user_search(0);
                             }
-                        });
-                    });
+                        }
+                    }
+                });
                 ui.add_space(4.0);
             });
     }
@@ -1835,6 +1834,7 @@ impl FemApp {
                 let presion_pos = self.movil.presion_pos;
                 let pulso_hecho = self.movil.pulso_hecho;
 
+                let visible = ui.clip_rect().expand(cell_w * 0.6);
                 for (idx, ((x, y, img_h), p)) in sitios
                     .iter()
                     .zip(self.active_list().iter().take(count))
@@ -1845,6 +1845,9 @@ impl FemApp {
                         base + Vec2::new(x, y),
                         Vec2::new(cell_w, img_h + PIE_TARJETA),
                     );
+                    if !visible.intersects(card) {
+                        continue;
+                    }
                     let img = Rect::from_min_size(card.min, Vec2::new(cell_w, img_h));
                     let is_fav = self.store.find_favorita(p.fuente, p.id).is_some();
                     let painter = ui
@@ -2070,6 +2073,11 @@ impl FemApp {
             .id_salt("fh_seguir")
             .auto_shrink([false, true])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .scroll_source(egui::containers::scroll_area::ScrollSource {
+                scroll_bar: false,
+                drag: egui::containers::scroll_area::DragScroll::Never,
+                mouse_wheel: false,
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
@@ -2255,78 +2263,52 @@ impl FemApp {
         let accent = self.accent;
         ui.add_space(2.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let enfocar = std::mem::take(&mut self.movil.salto_pagina);
+            let ir_salto = campo_salto_mini(ui, &mut self.page_jump, accent, enfocar);
+            // Solo dígitos en el salto.
+            let digitos: String = self
+                .page_jump
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .take(4)
+                .collect();
+            if digitos != self.page_jump {
+                self.page_jump = digitos;
+            }
+            if ir_salto {
+                self.ir_a_pagina_escrita();
+            }
+
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let puede_mas = self.store.perfil.fuente != Source::EHentai || self.eh_hay_mas;
                 if let Some(acc) = pager_pildora(ui, self.page, puede_mas, accent) {
                     match acc {
                         PagerAccion::Ir(p) => {
-                            self.movil.salto_pagina = false;
                             self.user_search(p);
                         }
                         PagerAccion::ToggleSalto => {
-                            self.movil.salto_pagina = !self.movil.salto_pagina;
+                            // `pág N` enfoca el salto compacto de la izquierda.
+                            self.movil.salto_pagina = true;
                         }
                     }
                 }
             });
         });
-
-        if self.movil.salto_pagina {
-            ui.add_space(8.0);
-            egui::Frame::new()
-                .fill(SUPERFICIE)
-                .corner_radius(18.0)
-                .stroke(Stroke::new(1.0, LINEA))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(RichText::new("Ir a").size(13.0).color(APAGADO));
-                        let (edit, ir) = campo_ir_pagina(
-                            ui,
-                            &mut self.page_jump,
-                            "página",
-                            (ui.available_width() - 8.0).max(120.0),
-                            accent,
-                        );
-                        if edit.changed() {
-                            let digitos: String = self
-                                .page_jump
-                                .chars()
-                                .filter(|c| c.is_ascii_digit())
-                                .take(4)
-                                .collect();
-                            if digitos != self.page_jump {
-                                self.page_jump = digitos;
-                            }
-                        }
-                        if ir {
-                            self.ir_a_pagina_escrita();
-                            self.movil.salto_pagina = false;
-                        }
-                    });
-                });
-        }
-        // Historial reciente como chips deslizables.
+        // Historial reciente (envuelto, sin scroll horizontal que atasque).
         if !self.store.historial.is_empty() {
             ui.add_space(8.0);
             let historial = self.store.historial.clone();
-            egui::ScrollArea::horizontal()
-                .id_salt("historial")
-                .auto_shrink([false, true])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(RichText::new("Recientes").size(12.5).color(APAGADO));
-                        for h in historial.iter().take(12) {
-                            if chip(ui, h, false, accent).clicked() {
-                                self.tags = h.clone();
-                                self.user_search(0);
-                            }
-                        }
-                    });
-                });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                ui.label(RichText::new("Recientes").size(12.5).color(APAGADO));
+                for h in historial.iter().take(10) {
+                    if chip(ui, h, false, accent).clicked() {
+                        self.tags = h.clone();
+                        self.user_search(0);
+                    }
+                }
+            });
         }
         ui.add_space(10.0);
         self.movil_grid(ui, Modo::Buscar);
@@ -3907,15 +3889,27 @@ impl FemApp {
             }
         }
         // Toque simple en el centro: mostrar/ocultar barras (los toques en
-        // las barras son para sus botones y no deben ocultarlas).
+        // las barras/controles son para sus botones y no deben ocultarlas).
         if resp.clicked() {
             let en_barra = resp.interact_pointer_pos().is_some_and(|pos| {
-                let top = Rect::from_min_size(area.left_top(), Vec2::new(area.width(), 54.0));
-                let bar = Rect::from_min_size(
-                    Pos2::new(area.left(), area.bottom() - 64.0),
-                    Vec2::new(area.width(), 64.0),
+                let top = Rect::from_min_size(
+                    area.left_top(),
+                    Vec2::new(area.width(), 58.0 + self.movil.safe_top),
                 );
-                top.contains(pos) || bar.contains(pos)
+                let dock_top = area.bottom() - 16.0 - 62.0;
+                let controles = if p.is_video {
+                    Rect::from_min_size(
+                        Pos2::new(area.left() + 12.0, dock_top - 10.0 - 52.0),
+                        Vec2::new(area.width() - 24.0, 52.0),
+                    )
+                } else {
+                    Rect::NOTHING
+                };
+                let abajo = Rect::from_min_max(
+                    Pos2::new(area.left(), dock_top - 10.0),
+                    area.right_bottom(),
+                );
+                top.contains(pos) || controles.contains(pos) || abajo.contains(pos)
             });
             if !en_barra {
                 self.movil.barras = !self.movil.barras;
@@ -3955,7 +3949,10 @@ impl FemApp {
                 }
                 // Si la reproducción falla después de descargar, se dice.
                 if !estado.is_empty() {
-                    overlay_video = Some((estado, None, true));
+                    overlay_video = Some((estado.clone(), None, true));
+                    if self.store.perfil.marcar_video_fallido(p.fuente, p.id) {
+                        self.store.save_perfil();
+                    }
                 }
             } else {
                 mostrar_caratula = true;
@@ -3965,11 +3962,18 @@ impl FemApp {
                     estado
                 };
                 let es_error = txt.to_ascii_lowercase().contains("error")
-                    || txt.to_ascii_lowercase().contains("no se pudo");
+                    || txt.to_ascii_lowercase().contains("no se pudo")
+                    || txt.to_ascii_lowercase().contains("fallo");
                 overlay_video = Some((txt, bajando, es_error));
             }
+            if let Some((_, bajando, true)) = &overlay_video
+                && bajando.is_none()
+                && self.store.perfil.marcar_video_fallido(p.fuente, p.id)
+            {
+                self.store.save_perfil();
+            }
 
-            // Controles del vídeo (encima de las barras).
+            // Controles del vídeo, por encima del dock (con aire para no chocar).
             if self.movil.barras && listo {
                 let mut seek_to: Option<f32> = None;
                 let (dur, pos, playing, muted) = match &self.video {
@@ -3977,22 +3981,29 @@ impl FemApp {
                     None => (0.0, 0.0, false, false),
                 };
                 let ctl_h = 52.0;
+                let dock_top = area.bottom() - 16.0 - 62.0;
                 let ctl = Rect::from_min_size(
-                    Pos2::new(area.left(), area.bottom() - 64.0 - ctl_h),
-                    Vec2::new(area.width(), ctl_h),
+                    Pos2::new(area.left() + 12.0, dock_top - 10.0 - ctl_h),
+                    Vec2::new(area.width() - 24.0, ctl_h),
                 );
                 ui.painter()
-                    .rect_filled(ctl, 0.0, Color32::from_black_alpha(185));
+                    .rect_filled(ctl, 16.0, con_alfa(SUPERFICIE, 236));
+                ui.painter().rect_stroke(
+                    ctl,
+                    16.0,
+                    Stroke::new(1.0, LINEA),
+                    egui::StrokeKind::Inside,
+                );
                 // Botones dibujados con iconos vectoriales (nada de emojis
                 // del sistema, que en Android salen como cuadros).
                 let r = Rect::from_min_size(
                     Pos2::new(ctl.left() + 10.0, ctl.top() + 8.0),
-                    Vec2::new(92.0, 36.0),
+                    Vec2::new(84.0, 36.0),
                 );
                 let bp = ui.interact(r, Id::unique("fh_vid_play"), Sense::click());
                 {
                     let p = ui.painter();
-                    p.rect_filled(r, 12.0, Color32::from_black_alpha(130));
+                    p.rect_filled(r, 12.0, Color32::from_black_alpha(90));
                     p.rect_stroke(
                         r,
                         12.0,
@@ -4001,29 +4012,29 @@ impl FemApp {
                     );
                     pintar_icono(
                         p,
-                        Pos2::new(r.left() + 20.0, r.center().y),
+                        Pos2::new(r.left() + 18.0, r.center().y),
                         15.0,
                         if playing { Icono::Pausa } else { Icono::Play },
                         Color32::WHITE,
                         1.9,
                     );
                     p.text(
-                        Pos2::new(r.left() + 36.0, r.center().y),
+                        Pos2::new(r.left() + 34.0, r.center().y),
                         Align2::LEFT_CENTER,
                         if playing { "Pausa" } else { "Play" },
-                        FontId::proportional(14.0),
+                        FontId::proportional(13.5),
                         Color32::WHITE,
                     );
                 }
                 let toggle = bp.clicked();
                 let r = Rect::from_min_size(
-                    Pos2::new(ctl.left() + 110.0, ctl.top() + 8.0),
-                    Vec2::new(44.0, 36.0),
+                    Pos2::new(ctl.left() + 100.0, ctl.top() + 8.0),
+                    Vec2::new(40.0, 36.0),
                 );
                 let bm = ui.interact(r, Id::unique("fh_vid_mute"), Sense::click());
                 {
                     let p = ui.painter();
-                    p.rect_filled(r, 12.0, Color32::from_black_alpha(130));
+                    p.rect_filled(r, 12.0, Color32::from_black_alpha(90));
                     p.rect_stroke(
                         r,
                         12.0,
@@ -4049,8 +4060,8 @@ impl FemApp {
                 }
                 let mute_click = bm.clicked();
                 let bar = Rect::from_min_max(
-                    Pos2::new(ctl.left() + 164.0, ctl.center().y - 6.0),
-                    Pos2::new(ctl.right() - 110.0, ctl.center().y + 6.0),
+                    Pos2::new(ctl.left() + 150.0, ctl.center().y - 6.0),
+                    Pos2::new(ctl.right() - 100.0, ctl.center().y + 6.0),
                 );
                 ui.painter()
                     .rect_filled(bar, 6.0, Color32::from_white_alpha(45));
@@ -4084,10 +4095,10 @@ impl FemApp {
                     }
                 );
                 ui.painter().text(
-                    Pos2::new(bar.right() + 10.0, ctl.center().y),
+                    Pos2::new(bar.right() + 8.0, ctl.center().y),
                     Align2::LEFT_CENTER,
                     t,
-                    FontId::proportional(14.0),
+                    FontId::proportional(13.0),
                     Color32::WHITE,
                 );
                 if let Some(s) = seek_to

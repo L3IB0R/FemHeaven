@@ -214,6 +214,9 @@ pub struct Perfil {
     pub idioma: String,
     /// Cómo se leen las galerías en el visor móvil (página o tira).
     pub lectura: Lectura,
+    /// Vídeos que fallaron al reproducir ("fuente:id"), para no volver a mostrarlos.
+    #[serde(default)]
+    pub videos_fallidos: Vec<String>,
     /// Estadísticas de uso.
     pub stats: Stats,
 }
@@ -243,6 +246,7 @@ impl Default for Perfil {
             filtros_ocultos: false,
             idioma: String::new(),
             lectura: Lectura::Pagina,
+            videos_fallidos: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -270,6 +274,29 @@ pub struct Favorita {
 impl Perfil {
     fn save(&self) -> Result<()> {
         write_json(&base_dir().join("perfil.json"), self)
+    }
+
+    pub fn video_fallido_clave(fuente: crate::booru::Source, id: u64) -> String {
+        format!("{:?}:{}", fuente, id)
+    }
+
+    pub fn es_video_fallido(&self, fuente: crate::booru::Source, id: u64) -> bool {
+        let k = Self::video_fallido_clave(fuente, id);
+        self.videos_fallidos.iter().any(|x| x == &k)
+    }
+
+    pub fn marcar_video_fallido(&mut self, fuente: crate::booru::Source, id: u64) -> bool {
+        let k = Self::video_fallido_clave(fuente, id);
+        if self.videos_fallidos.iter().any(|x| x == &k) {
+            return false;
+        }
+        self.videos_fallidos.push(k);
+        const MAX: usize = 400;
+        if self.videos_fallidos.len() > MAX {
+            let extra = self.videos_fallidos.len() - MAX;
+            self.videos_fallidos.drain(0..extra);
+        }
+        true
     }
 }
 
