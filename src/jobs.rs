@@ -220,7 +220,8 @@ pub enum Msg {
     },
     Saved {
         gen_id: u64,
-        path: String,
+        mensaje: String,
+        ya_existia: bool,
     },
     Fail {
         gen_id: u64,
@@ -452,17 +453,32 @@ pub fn write_into(dir: &Path, bytes: &[u8], base: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Resultado de guardar una imagen/vídeo.
+#[derive(Clone, Debug)]
+pub struct Guardado {
+    pub mensaje: String,
+    pub ya_existia: bool,
+}
+
 /// Guarda una descarga normal. En el móvil va a la **Galería del teléfono**
 /// (MediaStore); en el escritorio, a `~/FemHeavenData/descargas/`.
-pub fn write_picture(bytes: &[u8], base: &str) -> Result<String> {
+pub fn write_picture(bytes: &[u8], base: &str) -> Result<Guardado> {
     #[cfg(target_os = "android")]
     {
-        crate::android::guardar_en_galeria(bytes, base)
+        let (mensaje, ya_existia) = crate::android::guardar_en_galeria(bytes, base)?;
+        Ok(Guardado {
+            mensaje,
+            ya_existia,
+        })
     }
     #[cfg(not(target_os = "android"))]
     {
         let path = write_into(&data::descargas_dir(), bytes, base)?;
-        Ok(format!("guardada: {}", path.display()))
+        let ya_existia = false;
+        Ok(Guardado {
+            mensaje: format!("Guardado: {}", path.display()),
+            ya_existia,
+        })
     }
 }
 
@@ -994,8 +1010,12 @@ pub fn spawn_view_thread(
                     let res = (|| -> Result<Msg> {
                         std::thread::sleep(PAUSA_EH);
                         let b = bajar_eh_pagina(&agent, &url)?;
-                        let path = write_picture(&b, &base)?;
-                        Ok(Msg::Saved { gen_id, path })
+                        let g = write_picture(&b, &base)?;
+                        Ok(Msg::Saved {
+                            gen_id,
+                            mensaje: g.mensaje,
+                            ya_existia: g.ya_existia,
+                        })
                     })();
                     send_view_result(&tx, gen_id, res);
                     ctx.request_repaint();
@@ -1008,7 +1028,7 @@ pub fn spawn_view_thread(
                     base,
                 } => {
                     std::thread::sleep(PAUSA_EH);
-                    let res = (|| -> Result<String> {
+                    let res = (|| -> Result<Guardado> {
                         std::thread::sleep(PAUSA_EH);
                         let b = bajar_eh_pagina(&agent, &url)?;
                         write_picture(&b, &base)
@@ -1016,8 +1036,12 @@ pub fn spawn_view_thread(
                     // Un fallo puntual no tira abajo la descarga entera:
                     // la app lo apunta y pasa a la siguiente página.
                     match res {
-                        Ok(path) => {
-                            let _ = tx.send(Msg::EhBajadaOk { gen_id, id, path });
+                        Ok(g) => {
+                            let _ = tx.send(Msg::EhBajadaOk {
+                                gen_id,
+                                id,
+                                path: g.mensaje,
+                            });
                         }
                         Err(e) => {
                             let _ = tx.send(Msg::EhBajadaNo {
@@ -1046,7 +1070,11 @@ pub fn spawn_view_thread(
                 ViewJob::Save { gen_id, url, base } => {
                     let res = fetch_bytes(&agent, &url, true)
                         .and_then(|b| write_picture(&b, &base))
-                        .map(|path| Msg::Saved { gen_id, path });
+                        .map(|g| Msg::Saved {
+                            gen_id,
+                            mensaje: g.mensaje,
+                            ya_existia: g.ya_existia,
+                        });
                     send_view_result(&tx, gen_id, res);
                     ctx.request_repaint();
                 }
@@ -1104,8 +1132,8 @@ pub fn selftest() -> Result<()> {
                 "selftest_{}",
                 s.label().to_ascii_lowercase().replace('.', "")
             );
-            let path = write_picture(&b, &base)?;
-            println!("  disco: {path}");
+            let g = write_picture(&b, &base)?;
+            println!("  disco: {}", g.mensaje);
         }
         // Orden por puntaje, donde la fuente lo soporta.
         let top = booru::fetch(&a, s, tag, 0, Rating::Todo, Sort::Puntaje)?;
@@ -1178,9 +1206,8 @@ pub fn selftest() -> Result<()> {
                 img.height(),
                 b.len() / 1024
             );
-            let path = write_picture(&b, "selftest_ehentai")?;
-            println!("  disco: {path}");
-            let _ = std::fs::remove_file(path);
+            let g = write_picture(&b, "selftest_ehentai")?;
+            println!("  disco: {}", g.mensaje);
         }
     }
     // «solo seguro» debe rechazarse: E-Hentai es contenido adulto.

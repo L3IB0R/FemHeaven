@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.11.0)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.12.0)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -396,6 +396,22 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       cristal y píldoras de acción, y avisos flotantes en píldora. En
       escritorio no cambia la interfaz (la ficha E-Hentai mantiene su
       tarjeta centrada)
+- [x] M48 — v0.12.0: **pulido de fluidez y avisos en Android**.
+      Inicio sin buscador (queda solo en Buscar) y con más aire entre el
+      campo y la lupa. Carrusel de orígenes más suave. Toque largo más
+      lento (900 ms, con margen de movimiento reducido) para no abrir la
+      hoja al hacer scroll. La carga de vídeo se ve por encima de la
+      carátula: velo oscuro + tarjeta con spinner, texto, barra sólida y
+      porcentaje. Perfil ya no muestra la ruta interna de datos y gana la
+      fila «Filtros de búsqueda» (la píldora de filtros sale de Buscar).
+      Paginación más limpia: las flechas siguen igual y tocar «pág N»
+      abre un salto compacto (no la fila grande). En la vista previa de
+      E-Hentai las etiquetas se pliegan tras «Ver etiquetas (N)». Al
+      guardar, aviso visual claro sin rutas: «Guardado en tu galería ✦» o
+      «Ya estaba en tu galería ✦» (incluidos vídeos ya descargados, como
+      los que se volvían a pedir). Toasts de estado más visuales (icono +
+      animación, resultados y páginas legibles) y menos repintados durante
+      el scroll para que el deslizamiento se sienta más fluido.
 - [x] M45 — v0.9.9: **salto directo de página** en todas las fuentes. En
       Android, fila fija en Buscar con `pág N`, campo `ir a…` y botón `ir`
       (también Enter); en escritorio se arregla `ir a: nº` con botón `ir`.

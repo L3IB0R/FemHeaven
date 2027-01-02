@@ -329,6 +329,8 @@ struct EhVista {
     post: Post,
     meta: Option<crate::booru::EhMeta>,
     error: Option<String>,
+    /// Lista de etiquetas desplegada.
+    tags_abiertas: bool,
 }
 
 pub struct FemApp {
@@ -1379,13 +1381,28 @@ impl FemApp {
                     }
                     self.eh_bajar_siguiente();
                 }
-                Msg::Saved { gen_id, path } if gen_id == self.gen_id => {
+                Msg::Saved {
+                    gen_id,
+                    mensaje,
+                    ya_existia,
+                } if gen_id == self.gen_id => {
                     if debug {
-                        eprintln!("[fh] guardada: {path}");
+                        eprintln!("[fh] guardada: {mensaje} (ya={ya_existia})");
                     }
-                    self.store.perfil.stats.guardadas += 1;
-                    self.store.save_perfil();
-                    self.status = path;
+                    if !ya_existia {
+                        self.store.perfil.stats.guardadas += 1;
+                        self.store.save_perfil();
+                    }
+                    self.status = if ya_existia {
+                        "Ya estaba en tu galería ✦".into()
+                    } else {
+                        "Guardado en tu galería ✦".into()
+                    };
+                    // Animación breve de confirmación en el visor.
+                    #[cfg(target_os = "android")]
+                    {
+                        self.movil.aviso_guardado_hasta = Some(std::time::Instant::now());
+                    }
                 }
                 Msg::Fail { gen_id, msg } if gen_id == self.gen_id || gen_id == self.feed_gen => {
                     eprintln!("[fh] error: {msg}");
@@ -1860,6 +1877,7 @@ impl FemApp {
             post: p.clone(),
             meta: None,
             error: None,
+            tags_abiertas: false,
         });
         self.ensure_thumbs(vec![(p.fuente, p.id, p.thumb.clone())]);
         let _ = self.tx_view.send(ViewJob::EhMeta {
@@ -2300,7 +2318,7 @@ impl FemApp {
                                 );
                             }
 
-                            // Resto de tags, tocables para buscar.
+                            // Resto de tags, tocables para buscar (plegados por defecto).
                             let otros: Vec<&(String, String)> = m
                                 .tags
                                 .iter()
@@ -2311,34 +2329,58 @@ impl FemApp {
                                 })
                                 .collect();
                             if !otros.is_empty() {
-                                ui.add_space(8.0);
-                                ui.label(RichText::new("Etiquetas").size(12.0).color(apagado));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                                    for (ns, t) in otros {
-                                        let texto_tag = if ns.is_empty() {
-                                            t.clone()
-                                        } else {
-                                            format!("{ns}: {t}")
-                                        };
-                                        let b = ui.add(
-                                            egui::Button::new(
-                                                RichText::new(texto_tag)
-                                                    .size(12.0)
-                                                    .color(Color32::from_rgb(224, 221, 236)),
-                                            )
-                                            .fill(superficie_2)
-                                            .stroke(Stroke::new(1.0, linea))
-                                            .corner_radius(999.0),
-                                        );
-                                        if b.clicked() {
-                                            buscar = Some(format!("{ns}:{t}").trim().to_string());
-                                            if buscar.as_deref() == Some(":") {
-                                                buscar = Some(t.clone());
+                                ui.add_space(10.0);
+                                let abierta =
+                                    self.eh_vista.as_ref().is_some_and(|v| v.tags_abiertas);
+                                let texto_btn = if abierta {
+                                    format!("Ocultar etiquetas ({})", otros.len())
+                                } else {
+                                    format!("Ver etiquetas ({})", otros.len())
+                                };
+                                let b = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(texto_btn).size(13.0).color(texto),
+                                    )
+                                    .fill(superficie_2)
+                                    .stroke(Stroke::new(1.0, linea))
+                                    .corner_radius(12.0),
+                                );
+                                if b.clicked()
+                                    && let Some(v) = &mut self.eh_vista
+                                {
+                                    v.tags_abiertas = !abierta;
+                                }
+                                if self.eh_vista.as_ref().is_some_and(|v| v.tags_abiertas) {
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                        for (ns, t) in &otros {
+                                            let texto_tag = if ns.is_empty() {
+                                                (*t).clone()
+                                            } else {
+                                                format!("{ns}: {t}")
+                                            };
+                                            let b = ui.add(
+                                                egui::Button::new(
+                                                    RichText::new(texto_tag)
+                                                        .size(12.0)
+                                                        .color(Color32::from_rgb(224, 221, 236)),
+                                                )
+                                                .fill(superficie_2)
+                                                .stroke(Stroke::new(1.0, linea))
+                                                .corner_radius(999.0),
+                                            );
+                                            if b.clicked() {
+                                                let q = if ns.is_empty() {
+                                                    (*t).clone()
+                                                } else {
+                                                    format!("{ns}:{t}")
+                                                };
+                                                buscar = Some(q);
                                             }
                                         }
-                                    }
-                                });
+                                    });
+                                }
                             }
                         }
                         ui.add_space(8.0);
@@ -3215,12 +3257,22 @@ impl FemApp {
             && let Some(bytes) = self.full_bytes.clone()
         {
             match jobs::write_picture(&bytes, &base) {
-                Ok(msg) => {
-                    self.store.perfil.stats.guardadas += 1;
-                    self.store.save_perfil();
-                    self.status = msg;
+                Ok(g) => {
+                    if !g.ya_existia {
+                        self.store.perfil.stats.guardadas += 1;
+                        self.store.save_perfil();
+                    }
+                    self.status = if g.ya_existia {
+                        "Ya estaba en tu galería ✦".into()
+                    } else {
+                        "Guardado en tu galería ✦".into()
+                    };
+                    #[cfg(target_os = "android")]
+                    {
+                        self.movil.aviso_guardado_hasta = Some(std::time::Instant::now());
+                    }
                 }
-                Err(e) => self.status = format!("error al guardar: {e:#}"),
+                Err(e) => self.status = format!("No se pudo guardar: {e:#}"),
             }
             return;
         }
@@ -3237,12 +3289,22 @@ impl FemApp {
                 .map_err(anyhow::Error::from)
                 .and_then(|b| jobs::write_picture(&b, &base))
             {
-                Ok(msg) => {
-                    self.store.perfil.stats.guardadas += 1;
-                    self.store.save_perfil();
-                    self.status = msg;
+                Ok(g) => {
+                    if !g.ya_existia {
+                        self.store.perfil.stats.guardadas += 1;
+                        self.store.save_perfil();
+                    }
+                    self.status = if g.ya_existia {
+                        "Este vídeo ya estaba en tu galería ✦".into()
+                    } else {
+                        "Vídeo guardado en tu galería ✦".into()
+                    };
+                    #[cfg(target_os = "android")]
+                    {
+                        self.movil.aviso_guardado_hasta = Some(std::time::Instant::now());
+                    }
                 }
-                Err(e) => self.status = format!("error al guardar: {e:#}"),
+                Err(e) => self.status = format!("No se pudo guardar: {e:#}"),
             }
             return;
         }

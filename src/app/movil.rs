@@ -129,6 +129,10 @@ pub struct Movil {
     pub copias: Option<Vec<crate::backup::Copia>>,
     pub copia_confirmar: Option<crate::backup::Copia>,
     pub copia_ocupado: bool,
+    /// Animación breve de «guardado» (check).
+    pub aviso_guardado_hasta: Option<Instant>,
+    /// Salto de página compacto abierto.
+    pub salto_pagina: bool,
 }
 
 /// Foto de la galería del teléfono tal como la pinta el selector de avatar.
@@ -183,6 +187,8 @@ impl Default for Movil {
             copias: None,
             copia_confirmar: None,
             copia_ocupado: false,
+            aviso_guardado_hasta: None,
+            salto_pagina: false,
         }
     }
 }
@@ -406,6 +412,9 @@ enum Icono {
     Silencio,
     Sonido,
     Carpeta,
+    Ok,
+    Info,
+    X,
 }
 
 /// Dibuja un icono de línea sencillo y coherente con el resto de la app.
@@ -589,6 +598,18 @@ fn pintar_icono(p: &egui::Painter, c: Pos2, tam: f32, ic: Icono, color: Color32,
                 (-8.0, 6.6),
                 (-8.0, -5.4),
             ]);
+        }
+        Icono::Ok => {
+            linea(&[(-5.8, 0.8), (-1.8, 5.2), (6.4, -4.8)]);
+        }
+        Icono::Info => {
+            p.circle_stroke(c, 7.8 * s, st);
+            p.circle_filled(pt(0.0, -3.8), 1.1 * s, color);
+            p.line_segment([pt(0.0, -0.8), pt(0.0, 5.2)], st);
+        }
+        Icono::X => {
+            p.line_segment([pt(-5.2, -5.2), pt(5.2, 5.2)], st);
+            p.line_segment([pt(5.2, -5.2), pt(-5.2, 5.2)], st);
         }
     }
 }
@@ -804,22 +825,28 @@ fn campo_pildora(
     r
 }
 
-/// Píldora paginadora «‹ pág N ›». Devuelve la página (0-based) pedida
-/// al tocar una flecha.
+#[derive(Clone, Copy, Debug)]
+enum PagerAccion {
+    Ir(usize),
+    ToggleSalto,
+}
+
+/// Píldora paginadora «‹ pág N ›». Las flechas cambian de página y el
+/// centro abre/cierra el salto compacto.
 fn pager_pildora(
     ui: &mut egui::Ui,
     page: usize,
     puede_mas: bool,
     accent: Color32,
-) -> Option<usize> {
+) -> Option<PagerAccion> {
     let texto = format!("pág {}", page + 1);
     let w = (ui
         .painter()
         .layout_no_wrap(texto.clone(), FontId::proportional(13.5), accent)
         .size()
         .x
-        + 88.0)
-        .max(118.0);
+        + 96.0)
+        .max(126.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 20.0, SUPERFICIE_2);
@@ -829,13 +856,6 @@ fn pager_pildora(
         Stroke::new(1.0, LINEA),
         egui::StrokeKind::Inside,
     );
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        &texto,
-        FontId::proportional(13.5),
-        accent,
-    );
     let izq = Rect::from_center_size(
         Pos2::new(rect.left() + 22.0, rect.center().y),
         Vec2::splat(36.0),
@@ -844,8 +864,17 @@ fn pager_pildora(
         Pos2::new(rect.right() - 22.0, rect.center().y),
         Vec2::splat(36.0),
     );
+    let centro = Rect::from_min_max(
+        Pos2::new(izq.right() + 2.0, rect.top()),
+        Pos2::new(der.left() - 2.0, rect.bottom()),
+    );
     let r_izq = ui.interact(izq, Id::unique(("fh_pager_izq", page)), Sense::click());
     let r_der = ui.interact(der, Id::unique(("fh_pager_der", page)), Sense::click());
+    let r_centro = ui.interact(
+        centro,
+        Id::unique(("fh_pager_centro", page)),
+        Sense::click(),
+    );
     let color_izq = if page > 0 {
         TEXTO
     } else {
@@ -856,13 +885,23 @@ fn pager_pildora(
     } else {
         con_alfa(APAGADO, 90)
     };
+    p.text(
+        centro.center(),
+        Align2::CENTER_CENTER,
+        &texto,
+        FontId::proportional(13.5),
+        if r_centro.hovered() { TEXTO } else { accent },
+    );
     pintar_icono(p, izq.center(), 15.0, Icono::Atras, color_izq, 1.8);
     pintar_icono(p, der.center(), 15.0, Icono::Siguiente, color_der, 1.8);
     if r_izq.clicked() && page > 0 {
-        return Some(page - 1);
+        return Some(PagerAccion::Ir(page - 1));
     }
     if r_der.clicked() && puede_mas {
-        return Some(page + 1);
+        return Some(PagerAccion::Ir(page + 1));
+    }
+    if r_centro.clicked() {
+        return Some(PagerAccion::ToggleSalto);
     }
     None
 }
@@ -1289,18 +1328,28 @@ impl FemApp {
                 self.movil_atras();
             }
         }
-        // Mientras hay un dedo apoyado se repinta a menudo: egui solo
-        // detecta el «toque largo» si sigue recibiendo fotogramas durante
-        // la pulsación (si no, Android se queda quieto y no hay hoja).
         // Toque largo: se mide aquí porque egui necesita fotogramas
-        // durante la pulsación (y en Android solo hay si los pedimos).
+        // durante la pulsación. Solo se repinta mientras el gesto siga
+        // siendo un toque quieto (no un scroll).
         if ui.input(|i| i.pointer.any_down()) {
             if self.movil.presion.is_none() {
                 self.movil.presion = Some(std::time::Instant::now());
                 self.movil.presion_pos = ui.input(|i| i.pointer.interact_pos());
                 self.movil.pulso_hecho = false;
             }
-            ui.ctx().request_repaint_after(Duration::from_millis(70));
+            let origen = self.movil.presion_pos;
+            let actual = ui.input(|i| i.pointer.interact_pos());
+            let movio = match (origen, actual) {
+                (Some(o), Some(a)) => (a - o).length() > 14.0,
+                _ => false,
+            };
+            let vencido = self
+                .movil
+                .presion
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1100));
+            if !self.movil.pulso_hecho && !movio && !vencido {
+                ui.ctx().request_repaint_after(Duration::from_millis(70));
+            }
         } else {
             self.movil.presion = None;
         }
@@ -1338,10 +1387,10 @@ impl FemApp {
         // por detrás del dock flotante, como en las capturas.
         let full = ui.max_rect();
         let safe = self.movil.safe_top;
-        let hdr_h = if matches!(self.movil.sec, Sec::Feed | Sec::Buscar) {
-            HDR_H + safe
-        } else {
-            safe + 8.0
+        let hdr_h = match self.movil.sec {
+            Sec::Buscar => HDR_H + safe,
+            Sec::Feed => 72.0 + safe,
+            _ => safe + 8.0,
         };
         let cab = Rect::from_min_max(full.left_top(), Pos2::new(full.right(), full.top() + hdr_h));
         let contenido = Rect::from_min_max(
@@ -1353,7 +1402,8 @@ impl FemApp {
 
         if matches!(self.movil.sec, Sec::Feed | Sec::Buscar) {
             ui.scope_builder(egui::UiBuilder::new().max_rect(cab), |ui| {
-                self.movil_cabecera_busqueda(ui);
+                let con_busqueda = self.movil.sec == Sec::Buscar;
+                self.movil_cabecera_busqueda(ui, con_busqueda);
             });
         }
         ui.scope_builder(
@@ -1606,67 +1656,73 @@ impl FemApp {
     // Cabecera de búsqueda + chips de fuente
     // ------------------------------------------------------------------
 
-    fn movil_cabecera_busqueda(&mut self, ui: &mut egui::Ui) {
+    fn movil_cabecera_busqueda(&mut self, ui: &mut egui::Ui, con_busqueda: bool) {
         let accent = self.accent;
         ui.add_space(self.movil.safe_top + 6.0);
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(12, 0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let mut enter = false;
-                    let es_enlace = super::enlace_eh(&self.tags).is_some();
-                    let field_w = (ui.available_width() - 46.0 - 8.0).max(80.0);
-                    let edit = campo_pildora(
-                        ui,
-                        &mut self.tags,
-                        if es_enlace {
-                            "enlace de E-Hentai: pulsa abrir"
-                        } else if self.store.perfil.fuente == Source::Video {
-                            "Buscar vídeos por tags…"
-                        } else {
-                            "Buscar tags o pegar enlace…"
-                        },
-                        field_w,
-                        46.0,
-                        15.5,
-                    );
-                    if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        enter = true;
-                    }
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
-                    let go = boton_icono_redondo(
-                        ui,
-                        r,
-                        Id::unique("fh_buscar_go"),
-                        if es_enlace { Icono::Abrir } else { Icono::Lupa },
-                        accent,
-                        Stroke::NONE,
-                        Color32::from_rgb(18, 15, 24),
-                    );
-                    if (go || enter) && es_enlace {
-                        // Un enlace pegado abre esa galería directamente.
-                        self.abrir_enlace();
-                    } else if go || enter {
-                        // Buscar siempre busca el texto escrito (si está
-                        // vacío, explora lo más reciente): se pasa a la
-                        // sección Buscar para que se vean los resultados.
-                        self.movil.sec = Sec::Buscar;
-                        if self.tab != Tab::Galeria {
-                            self.set_tab(Tab::Galeria);
+                if con_busqueda {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let mut enter = false;
+                        let es_enlace = super::enlace_eh(&self.tags).is_some();
+                        let field_w = (ui.available_width() - 48.0 - 12.0).max(80.0);
+                        let edit = campo_pildora(
+                            ui,
+                            &mut self.tags,
+                            if es_enlace {
+                                "enlace de E-Hentai: pulsa abrir"
+                            } else if self.store.perfil.fuente == Source::Video {
+                                "Buscar vídeos por tags…"
+                            } else {
+                                "Buscar tags o pegar enlace…"
+                            },
+                            field_w,
+                            46.0,
+                            15.5,
+                        );
+                        if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            enter = true;
                         }
-                        self.user_search(0);
-                    }
-                });
-                ui.add_space(8.0);
-                // Chips de fuente deslizables, altos y muy redondeados.
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                        let go = boton_icono_redondo(
+                            ui,
+                            r,
+                            Id::unique("fh_buscar_go"),
+                            if es_enlace { Icono::Abrir } else { Icono::Lupa },
+                            accent,
+                            Stroke::NONE,
+                            Color32::from_rgb(18, 15, 24),
+                        );
+                        if (go || enter) && es_enlace {
+                            // Un enlace pegado abre esa galería directamente.
+                            self.abrir_enlace();
+                        } else if go || enter {
+                            // Buscar siempre busca el texto escrito (si está
+                            // vacío, explora lo más reciente): se pasa a la
+                            // sección Buscar para que se vean los resultados.
+                            self.movil.sec = Sec::Buscar;
+                            if self.tab != Tab::Galeria {
+                                self.set_tab(Tab::Galeria);
+                            }
+                            self.user_search(0);
+                        }
+                    });
+                    ui.add_space(10.0);
+                } else {
+                    ui.label(RichText::new("Inicio").size(22.0).strong().color(TEXTO));
+                    ui.add_space(8.0);
+                }
+
+                // Chips de fuente deslizables, con inercia suave.
                 egui::ScrollArea::horizontal()
                     .id_salt("chips_fuente")
                     .auto_shrink([false, true])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.spacing_mut().item_spacing.x = 10.0;
                             for s in Source::EN_COMBO {
                                 if origen_chip(ui, s, self.store.perfil.fuente == s, accent)
                                     .clicked()
@@ -1683,7 +1739,7 @@ impl FemApp {
                             }
                         });
                     });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
             });
     }
 
@@ -1901,12 +1957,12 @@ impl FemApp {
                         Sense::click(),
                     );
 
-                    // Toque largo (650 ms sin mover el dedo): hoja de opciones.
+                    // Toque largo (900 ms sin mover el dedo): hoja de opciones.
                     if let (Some(t0), Some(origen), Some(pos)) = (presion, presion_pos, pos_dedo)
                         && !pulso_hecho
                         && !pulso_local
-                        && t0.elapsed() >= Duration::from_millis(650)
-                        && (pos - origen).length() < 22.0
+                        && t0.elapsed() >= Duration::from_millis(900)
+                        && (pos - origen).length() < 14.0
                         && dedo_abajo
                         && card.contains(pos)
                     {
@@ -2199,39 +2255,57 @@ impl FemApp {
         let accent = self.accent;
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if chip(ui, "Filtros", self.movil.filtros, accent).clicked() {
-                self.movil.filtros = !self.movil.filtros;
-            }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let puede_mas = self.store.perfil.fuente != Source::EHentai || self.eh_hay_mas;
-                if let Some(p) = pager_pildora(ui, self.page, puede_mas, accent) {
-                    self.user_search(p);
+                if let Some(acc) = pager_pildora(ui, self.page, puede_mas, accent) {
+                    match acc {
+                        PagerAccion::Ir(p) => {
+                            self.movil.salto_pagina = false;
+                            self.user_search(p);
+                        }
+                        PagerAccion::ToggleSalto => {
+                            self.movil.salto_pagina = !self.movil.salto_pagina;
+                        }
+                    }
                 }
             });
         });
-        ui.add_space(8.0);
-        // Ir a página: píldora con flechita redonda de acento.
-        let (edit, ir) = campo_ir_pagina(
-            ui,
-            &mut self.page_jump,
-            "Ir a página…",
-            ui.available_width(),
-            accent,
-        );
-        if edit.changed() {
-            let digitos: String = self
-                .page_jump
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .take(4)
-                .collect();
-            if digitos != self.page_jump {
-                self.page_jump = digitos;
-            }
-        }
-        if ir {
-            self.ir_a_pagina_escrita();
+
+        if self.movil.salto_pagina {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(SUPERFICIE)
+                .corner_radius(18.0)
+                .stroke(Stroke::new(1.0, LINEA))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new("Ir a").size(13.0).color(APAGADO));
+                        let (edit, ir) = campo_ir_pagina(
+                            ui,
+                            &mut self.page_jump,
+                            "página",
+                            (ui.available_width() - 8.0).max(120.0),
+                            accent,
+                        );
+                        if edit.changed() {
+                            let digitos: String = self
+                                .page_jump
+                                .chars()
+                                .filter(|c| c.is_ascii_digit())
+                                .take(4)
+                                .collect();
+                            if digitos != self.page_jump {
+                                self.page_jump = digitos;
+                            }
+                        }
+                        if ir {
+                            self.ir_a_pagina_escrita();
+                            self.movil.salto_pagina = false;
+                        }
+                    });
+                });
         }
         // Historial reciente como chips deslizables.
         if !self.store.historial.is_empty() {
@@ -2550,11 +2624,38 @@ impl FemApp {
                             "Fuente por defecto",
                             self.store.perfil.fuente.label(),
                             true,
-                            true,
+                            false,
                         )
                         .clicked()
                         {
                             self.movil.ajuste = Some(Ajuste::Fuente);
+                        }
+                        let mut activos: Vec<String> = Vec::new();
+                        if self.store.perfil.min_score > 0 {
+                            activos.push(format!("score ≥ {}", self.store.perfil.min_score));
+                        }
+                        if self.store.perfil.ocultar_videos {
+                            activos.push("sin vídeos".into());
+                        }
+                        if !self.store.perfil.excluir.trim().is_empty() {
+                            activos.push("exclusiones".into());
+                        }
+                        if self.store.perfil.solo_hd {
+                            activos.push("solo HD".into());
+                        }
+                        let filtros_txt = if activos.is_empty() {
+                            "ninguno".to_string()
+                        } else {
+                            format!(
+                                "{} activo{}",
+                                activos.len(),
+                                if activos.len() == 1 { "" } else { "s" }
+                            )
+                        };
+                        if fila_limpia(ui, "Filtros de búsqueda", &filtros_txt, true, true)
+                            .clicked()
+                        {
+                            self.movil.filtros = true;
                         }
                     });
 
@@ -2747,12 +2848,6 @@ impl FemApp {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                         fila_limpia(ui, "FemHeaven", env!("CARGO_PKG_VERSION"), false, true);
                     });
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!("datos: {}", self.store.dir.display()))
-                        .size(10.5)
-                        .color(APAGADO),
-                );
                 ui.add_space(DOCK_H + DOCK_MARGEN + 28.0);
             });
 
@@ -3830,6 +3925,8 @@ impl FemApp {
         // ---- vídeo / imagen / carátula / spinner ----
         let frame = self.zoom;
         let mut mostrar_caratula = false;
+        #[allow(clippy::type_complexity)]
+        let mut overlay_video: Option<(String, Option<(u64, u64)>, bool)> = None;
         if p.is_video {
             let ctx = self.ctx.clone();
             if let Some(v) = &mut self.video {
@@ -3858,60 +3955,18 @@ impl FemApp {
                 }
                 // Si la reproducción falla después de descargar, se dice.
                 if !estado.is_empty() {
-                    let w = (area.width() - 40.0).max(160.0);
-                    let r = Rect::from_center_size(area.center(), Vec2::new(w, 84.0));
-                    ui.painter()
-                        .rect_filled(r, 14.0, Color32::from_black_alpha(215));
-                    texto_centrado_envuelto(
-                        ui,
-                        r.center(),
-                        w - 28.0,
-                        &estado,
-                        15.0,
-                        Color32::from_rgb(255, 160, 160),
-                    );
+                    overlay_video = Some((estado, None, true));
                 }
             } else {
                 mostrar_caratula = true;
-                let sp = Rect::from_center_size(
-                    area.center() + Vec2::new(0.0, -28.0),
-                    Vec2::splat(30.0),
-                );
-                ui.put(sp, egui::Spinner::new().size(30.0));
-                let (txt, color) = if estado.is_empty() {
-                    ("preparando el vídeo…".to_string(), Color32::GRAY)
+                let txt = if estado.is_empty() {
+                    "Preparando el vídeo…".to_string()
                 } else {
-                    (estado, Color32::from_rgb(255, 160, 160))
+                    estado
                 };
-                texto_centrado_envuelto(
-                    ui,
-                    area.center() + Vec2::new(0.0, 44.0),
-                    (area.width() - 80.0).min(340.0),
-                    &txt,
-                    15.5,
-                    color,
-                );
-                if let Some((hechas, total)) = bajando {
-                    let w = (area.width() - 80.0).min(320.0);
-                    let bar = Rect::from_center_size(
-                        area.center() + Vec2::new(0.0, 52.0),
-                        Vec2::new(w, 10.0),
-                    );
-                    ui.painter()
-                        .rect_filled(bar, 5.0, Color32::from_white_alpha(45));
-                    if total > 0 {
-                        let frac = (hechas as f32 / total as f32).clamp(0.0, 1.0);
-                        let f = Rect::from_min_size(bar.min, Vec2::new(w * frac, bar.height()));
-                        ui.painter().rect_filled(f, 5.0, accent);
-                        ui.painter().text(
-                            bar.center() + Vec2::new(0.0, 14.0),
-                            Align2::CENTER_TOP,
-                            format!("{}%", (frac * 100.0).round() as u32),
-                            FontId::proportional(13.0),
-                            Color32::LIGHT_GRAY,
-                        );
-                    }
-                }
+                let es_error = txt.to_ascii_lowercase().contains("error")
+                    || txt.to_ascii_lowercase().contains("no se pudo");
+                overlay_video = Some((txt, bajando, es_error));
             }
 
             // Controles del vídeo (encima de las barras).
@@ -4145,6 +4200,76 @@ impl FemApp {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::from_white_alpha(235),
                 );
+            }
+        }
+
+        // Overlay de carga/error de vídeo, encima de la carátula (nunca detrás).
+        if let Some((txt, bajando, es_error)) = overlay_video {
+            ui.painter()
+                .rect_filled(area, 0.0, Color32::from_black_alpha(135));
+            let card_w = (area.width() - 56.0).clamp(220.0, 340.0);
+            let card_h = if bajando.is_some() { 156.0 } else { 118.0 };
+            let card = Rect::from_center_size(area.center(), Vec2::new(card_w, card_h));
+            ui.painter()
+                .rect_filled(card, 22.0, Color32::from_rgba_unmultiplied(24, 22, 33, 248));
+            ui.painter().rect_stroke(
+                card,
+                22.0,
+                Stroke::new(1.0, con_alfa(accent, 100)),
+                egui::StrokeKind::Inside,
+            );
+            if !es_error {
+                let sp = Rect::from_center_size(
+                    card.center() + Vec2::new(0.0, -30.0),
+                    Vec2::splat(28.0),
+                );
+                ui.put(sp, egui::Spinner::new().size(28.0).color(accent));
+            }
+            let color = if es_error {
+                Color32::from_rgb(255, 160, 160)
+            } else {
+                TEXTO
+            };
+            texto_centrado_envuelto(
+                ui,
+                card.center() + Vec2::new(0.0, 8.0),
+                card_w - 36.0,
+                &txt,
+                15.0,
+                color,
+            );
+            if let Some((hechas, total)) = bajando {
+                let w = card_w - 44.0;
+                let bar = Rect::from_center_size(
+                    card.center() + Vec2::new(0.0, 44.0),
+                    Vec2::new(w, 10.0),
+                );
+                ui.painter().rect_filled(
+                    bar,
+                    5.0,
+                    Color32::from_rgba_unmultiplied(70, 66, 86, 255),
+                );
+                if total > 0 {
+                    let frac = (hechas as f32 / total as f32).clamp(0.0, 1.0);
+                    let fill = Rect::from_min_size(bar.min, Vec2::new(w * frac, bar.height()));
+                    ui.painter().rect_filled(fill, 5.0, accent);
+                    ui.painter().text(
+                        bar.center() + Vec2::new(0.0, 16.0),
+                        Align2::CENTER_TOP,
+                        format!("{}%", (frac * 100.0).round() as u32),
+                        FontId::proportional(13.0),
+                        APAGADO,
+                    );
+                } else {
+                    let mb = hechas as f32 / (1024.0 * 1024.0);
+                    ui.painter().text(
+                        bar.center() + Vec2::new(0.0, 16.0),
+                        Align2::CENTER_TOP,
+                        format!("{mb:.1} MB descargados"),
+                        FontId::proportional(12.0),
+                        APAGADO,
+                    );
+                }
             }
         }
 
@@ -4838,17 +4963,16 @@ impl FemApp {
         if self.status.is_empty() {
             return;
         }
-        // Se desvanece en el último medio segundo.
-        let vida = 4.0f32;
+        let vida = 3.2f32;
         let edad = self
             .movil
             .status_t0
             .map(|t| ahora.saturating_duration_since(t))
             .unwrap_or_default();
         let seg = edad.as_secs_f32();
-        let alfa = ((vida - seg) / 0.5).clamp(0.0, 1.0);
+        let alfa = ((vida - seg) / 0.35).clamp(0.0, 1.0);
         let a = (alfa * 255.0) as u8;
-        ui.ctx().request_repaint_after(Duration::from_millis(90));
+        ui.ctx().request_repaint_after(Duration::from_millis(80));
         if alfa <= 0.0 {
             self.status.clear();
             self.movil.status_visto.clear();
@@ -4867,30 +4991,95 @@ impl FemApp {
             )
         };
         let accent = self.accent;
-        // El aviso no debe desbordar la pantalla (rutas largas de guardado).
-        let aviso = if self.status.chars().count() > 48 {
-            let corto: String = self.status.chars().take(45).collect();
-            format!("{corto}…")
+        let aviso = self.status.clone();
+        let es_guardado = aviso.contains("Guardado") || aviso.contains("Ya estaba");
+        let es_error = aviso.to_ascii_lowercase().contains("error")
+            || aviso.to_ascii_lowercase().contains("no se pudo")
+            || aviso.to_ascii_lowercase().contains("no pude");
+        let es_pagina =
+            aviso.to_ascii_lowercase().starts_with("página ") || aviso.contains(" · página ");
+        let es_resultados = aviso.contains("resultados");
+
+        // Número destacado para "N resultados..."
+        let numero_destacado = if es_resultados {
+            aviso
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
         } else {
-            self.status.clone()
+            None
         };
+
+        let (icono, icono_color, texto) = if es_guardado {
+            (Icono::Ok, Color32::from_rgb(140, 235, 170), aviso.clone())
+        } else if es_error {
+            (Icono::X, Color32::from_rgb(255, 140, 140), aviso.clone())
+        } else if es_pagina {
+            (Icono::Siguiente, accent, aviso.clone())
+        } else {
+            (Icono::Info, accent, aviso.clone())
+        };
+
+        let pop = if es_guardado {
+            let t = (seg / 0.28).clamp(0.0, 1.0);
+            1.0 + (1.0 - t) * 0.08
+        } else {
+            1.0
+        };
+
         egui::Area::new(Id::unique("fh_status_m"))
             .order(egui::Order::Foreground)
             .anchor(ancla.0, ancla.1)
             .show(ui.ctx(), |ui| {
+                let escala = pop;
                 egui::Frame::new()
-                    .fill(con_alfa(SUPERFICIE_2, (232.0 * alfa) as u8))
-                    .stroke(Stroke::new(1.0, con_alfa(LINEA, a)))
+                    .fill(con_alfa(SUPERFICIE_2, (238.0 * alfa) as u8))
+                    .stroke(Stroke::new(
+                        1.0,
+                        con_alfa(if es_guardado { icono_color } else { LINEA }, a),
+                    ))
                     .corner_radius(999.0)
-                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .inner_margin(egui::Margin::symmetric(14, 9))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            let (punto, _) =
-                                ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(punto.center(), 3.5, con_alfa(accent, a));
-                            ui.label(RichText::new(&aviso).size(12.5).color(con_alfa(TEXTO, a)));
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (badge, _) =
+                                ui.allocate_exact_size(Vec2::splat(24.0 * escala), Sense::hover());
+                            let centro = badge.center();
+                            ui.painter().circle_filled(
+                                centro,
+                                12.0 * escala,
+                                con_alfa(icono_color, (38.0 * alfa) as u8),
+                            );
+                            pintar_icono(
+                                ui.painter(),
+                                centro,
+                                14.0 * escala,
+                                icono,
+                                con_alfa(icono_color, a),
+                                1.8,
+                            );
+                            if let Some(n) = numero_destacado {
+                                ui.label(
+                                    RichText::new(n.to_string())
+                                        .size(14.0)
+                                        .strong()
+                                        .color(con_alfa(accent, a)),
+                                );
+                                let resto = texto
+                                    .split_once(' ')
+                                    .map(|(_, r)| r.to_string())
+                                    .unwrap_or_default();
+                                if !resto.is_empty() {
+                                    ui.label(
+                                        RichText::new(resto).size(12.5).color(con_alfa(TEXTO, a)),
+                                    );
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(&texto).size(12.5).color(con_alfa(TEXTO, a)),
+                                );
+                            }
                         });
                     });
             });

@@ -306,15 +306,14 @@ pub fn nombres_en_galeria() -> Result<std::collections::HashSet<String>> {
 }
 
 /// Guarda `bytes` en la Galería del teléfono (Pictures o Movies, según sea
-/// imagen o vídeo) dentro de la carpeta `FemHeaven`. Devuelve el mensaje
-/// que se muestra en la barra de estado.
-pub fn guardar_en_galeria(bytes: &[u8], base: &str) -> Result<String> {
-    let (_, nombre, carpeta) = destino(bytes, base)?;
+/// imagen o vídeo) dentro de la carpeta `FemHeaven`. Devuelve `(mensaje, ya_existia)`.
+pub fn guardar_en_galeria(bytes: &[u8], base: &str) -> Result<(String, bool)> {
+    let (_, nombre, _carpeta) = destino(bytes, base)?;
     let (_, ya) = insertar_uri(bytes, base)?;
     if ya {
-        Ok(format!("ya estaba en la Galería: {carpeta}/{nombre}"))
+        Ok((format!("Ya estaba en tu galería: {nombre}"), true))
     } else {
-        Ok(format!("guardada en la Galería: {carpeta}/{nombre}"))
+        Ok(("Guardado en tu galería".to_string(), false))
     }
 }
 
