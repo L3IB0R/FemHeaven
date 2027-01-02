@@ -2021,11 +2021,29 @@ impl FemApp {
         };
         let margen_lat = if es_hoja { 18.0 } else { 16.0 };
         let ancho = (ancho_total - margen_lat * 2.0).max(220.0);
-        let alto_scroll = if es_hoja {
-            (pantalla.height() * 0.58).clamp(220.0, 540.0)
+        // La hoja se dimensiona a mano (asa + scroll + pie) para que el
+        // botón de abrir quede siempre dentro de la pantalla desde el
+        // primer fotograma, sin esperar a que el área crezca al tocar.
+        let margenes_v = if es_hoja { 28.0 } else { 32.0 };
+        let cabecera_v = if es_hoja { 20.0 } else { 0.0 };
+        let mut pie_v = 0.0f32;
+        if error.is_some() {
+            pie_v += 44.0 + 6.0;
+        }
+        if progreso.is_some() {
+            pie_v += 48.0 + 4.0 + 44.0;
+        } else {
+            pie_v += 48.0;
+        }
+        let alto_scroll_deseado = if es_hoja {
+            (pantalla.height() * 0.50).clamp(200.0, 460.0)
         } else {
             (pantalla.height() * 0.56).clamp(220.0, 520.0)
         };
+        let alto_scroll_max =
+            (pantalla.height() - 16.0 - margenes_v - cabecera_v - 8.0 - pie_v).max(140.0);
+        let alto_scroll = alto_scroll_deseado.min(alto_scroll_max);
+        let alto_hoja = margenes_v + cabecera_v + alto_scroll + 8.0 + pie_v;
         let tomando = meta.is_none() && error.is_none();
 
         let marco = if es_hoja {
@@ -2060,15 +2078,16 @@ impl FemApp {
         };
         // Modal de una sola capa: la cortina queda detrás de la hoja y
         // nunca la tapa ni se come los toques.
-        let area_modal =
-            egui::Modal::default_area(egui::Id::unique("fh_ehvista")).anchor(ancla.0, ancla.1);
+        let area_modal = egui::Modal::default_area(egui::Id::unique("fh_ehvista"))
+            .anchor(ancla.0, ancla.1)
+            .default_size(Vec2::new(ancho_total, alto_hoja));
         let modal = egui::Modal::new(egui::Id::unique("fh_ehvista"))
             .area(area_modal)
             .backdrop_color(Color32::from_black_alpha(165))
             .frame(marco)
             .show(ctx, |ui| {
                 ui.set_width(ancho);
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
 
                 if es_hoja {
                     // Asa de la hoja.
@@ -2078,13 +2097,17 @@ impl FemApp {
                         2.0,
                         Color32::from_rgb(76, 72, 94),
                     );
+                    ui.add_space(6.0);
                 }
 
                 egui::ScrollArea::vertical()
                     .id_salt("fh_ehvista_scroll")
                     .max_height(alto_scroll)
+                    .min_scrolled_height(alto_scroll)
+                    .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                         // Portada redondeada grande con la miniatura.
                         let alto_img = (ancho * 0.52).clamp(140.0, 210.0);
                         let (r, _) =
@@ -2426,15 +2449,17 @@ impl FemApp {
                     }
                 };
                 // Pie: reintentar (si falló) y abrir la galería.
-                if error.is_some()
-                    && ui
+                if error.is_some() {
+                    if ui
                         .add_sized(
                             Vec2::new(ancho, 44.0),
                             boton_p("Reintentar datos".into(), false),
                         )
                         .clicked()
-                {
-                    reintentar = true;
+                    {
+                        reintentar = true;
+                    }
+                    ui.add_space(6.0);
                 }
                 if let Some(pag) = progreso {
                     if ui

@@ -83,12 +83,6 @@ pub struct Movil {
     pub swipe_origen: Option<Pos2>,
     /// Desplazamiento acumulado del arrastre (para el swipe de página).
     pub swipe_dx: f32,
-    /// Cuándo empezó la pulsación actual y dónde (toque largo manual).
-    pub presion: Option<std::time::Instant>,
-    pub presion_pos: Option<Pos2>,
-    /// El último toque largo ya abrió su hoja (para no abrirla dos veces
-    /// ni abrir el visor al soltar).
-    pub pulso_hecho: bool,
     /// Tarjeta cuya hoja de opciones está abierta (toque largo).
     pub hoja: Option<usize>,
     /// Hoja modal de ajustes abierta (selector de una opción del perfil).
@@ -168,9 +162,6 @@ impl Default for Movil {
             nuevo_tag: String::new(),
             swipe_origen: None,
             swipe_dx: 0.0,
-            presion: None,
-            presion_pos: None,
-            pulso_hecho: false,
             hoja: None,
             ajuste: None,
             grid_gen: 0,
@@ -838,6 +829,74 @@ fn campo_pildora(
     r
 }
 
+/// Campo píldora de búsqueda con una «×» a la derecha para vaciar lo
+/// escrito con un toque (sin borrar letra a letra).
+fn campo_busqueda_pildora(
+    ui: &mut egui::Ui,
+    texto: &mut String,
+    hint: &str,
+    ancho: f32,
+    alto: f32,
+    tam: f32,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ancho, alto), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, alto / 2.0, SUPERFICIE);
+    p.rect_stroke(
+        rect,
+        alto / 2.0,
+        Stroke::new(1.0, LINEA),
+        egui::StrokeKind::Inside,
+    );
+    let tiene_texto = !texto.is_empty();
+    let der = if tiene_texto { 48.0 } else { 16.0 };
+    let edit_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 16.0, rect.top()),
+        Pos2::new(rect.right() - der, rect.bottom()),
+    );
+    let mut resp = None;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(edit_rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+        |ui| {
+            resp = Some(
+                ui.add(
+                    egui::TextEdit::singleline(texto)
+                        .frame(egui::Frame::NONE)
+                        .hint_text(hint)
+                        .font(FontId::proportional(tam))
+                        .desired_width(edit_rect.width()),
+                ),
+            );
+        },
+    );
+    let r = resp.expect("el campo siempre se pinta");
+    let mut limpiar = false;
+    if tiene_texto {
+        let xr = Rect::from_center_size(
+            Pos2::new(rect.right() - 24.0, rect.center().y),
+            Vec2::splat(34.0),
+        );
+        let xresp = ui.interact(xr, Id::unique("fh_buscar_limpiar"), Sense::click());
+        let px = ui.painter();
+        if xresp.hovered() || xresp.is_pointer_button_down_on() {
+            px.circle_filled(xr.center(), 15.0, Color32::from_white_alpha(12));
+        }
+        pintar_icono(px, xr.center(), 13.0, Icono::Cerrar, APAGADO, 1.7);
+        if xresp.clicked() {
+            limpiar = true;
+        }
+    }
+    if limpiar {
+        texto.clear();
+        r.request_focus();
+    } else if ui.input(|i| i.pointer.any_click()) && ui.rect_contains_pointer(rect) {
+        r.request_focus();
+    }
+    r
+}
+
 /// Pequeña flecha hacia abajo para los botones que abren una hoja.
 fn pintar_chevron_abajo(p: &egui::Painter, c: Pos2, color: Color32) {
     let st = Stroke::new(1.6, color);
@@ -1335,32 +1394,6 @@ impl FemApp {
                 self.movil_atras();
             }
         }
-        // Toque largo: se mide aquí porque egui necesita fotogramas
-        // durante la pulsación. Solo se repinta mientras el gesto siga
-        // siendo un toque quieto (no un scroll).
-        if ui.input(|i| i.pointer.any_down()) {
-            if self.movil.presion.is_none() {
-                self.movil.presion = Some(std::time::Instant::now());
-                self.movil.presion_pos = ui.input(|i| i.pointer.interact_pos());
-                self.movil.pulso_hecho = false;
-            }
-            let origen = self.movil.presion_pos;
-            let actual = ui.input(|i| i.pointer.interact_pos());
-            let movio = match (origen, actual) {
-                (Some(o), Some(a)) => (a - o).length() > 14.0,
-                _ => false,
-            };
-            let vencido = self
-                .movil
-                .presion
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1100));
-            if !self.movil.pulso_hecho && !movio && !vencido {
-                ui.ctx().request_repaint_after(Duration::from_millis(70));
-            }
-        } else {
-            self.movil.presion = None;
-        }
-
         // Arranque: el splash se mantiene; la bienvenida de escritorio se
         // salta (en el móvil los ajustes están a un toque en Perfil).
         match self.fase {
@@ -1697,7 +1730,7 @@ impl FemApp {
                         let mut enter = false;
                         let es_enlace = super::enlace_eh(&self.tags).is_some();
                         let field_w = (ui.available_width() - 48.0 - 12.0).max(80.0);
-                        let edit = campo_pildora(
+                        let edit = campo_busqueda_pildora(
                             ui,
                             &mut self.tags,
                             if es_enlace {
@@ -1833,7 +1866,6 @@ impl FemApp {
         let mut abrio = false;
         let mut fav_idx: Option<usize> = None;
         let mut hoja_local: Option<usize> = None;
-        let mut pulso_local = false;
 
         egui::ScrollArea::vertical()
             .id_salt(("grid", modo, self.movil.grid_gen))
@@ -1877,11 +1909,6 @@ impl FemApp {
                 );
                 let base = canvas.min;
                 let ahora = ui.ctx().input(|i| i.time) as f32;
-                let pos_dedo = ui.input(|i| i.pointer.interact_pos());
-                let dedo_abajo = ui.input(|i| i.pointer.any_down());
-                let presion = self.movil.presion;
-                let presion_pos = self.movil.presion_pos;
-                let pulso_hecho = self.movil.pulso_hecho;
 
                 let visible = ui.clip_rect().expand(cell_w * 0.6);
                 for (idx, ((x, y, img_h), p)) in sitios
@@ -2009,23 +2036,13 @@ impl FemApp {
                         Sense::click(),
                     );
 
-                    // Toque largo (900 ms sin mover el dedo): hoja de opciones.
-                    if let (Some(t0), Some(origen), Some(pos)) = (presion, presion_pos, pos_dedo)
-                        && !pulso_hecho
-                        && !pulso_local
-                        && t0.elapsed() >= Duration::from_millis(900)
-                        && (pos - origen).length() < 14.0
-                        && dedo_abajo
-                        && card.contains(pos)
-                    {
-                        pulso_local = true;
-                        hoja_local = Some(idx);
-                    }
+                    // Solo el botón «···» abre las opciones de la galería;
+                    // tocar la tarjeta la abre directamente (sin toque largo).
                     if resp_mas.clicked() {
                         hoja_local = Some(idx);
                     } else if resp_fav.clicked() {
                         fav_idx = Some(idx);
-                    } else if resp_card.clicked() && !pulso_local && !pulso_hecho {
+                    } else if resp_card.clicked() {
                         abrir.get_or_insert((p.fuente, p.id));
                     }
                 }
@@ -2068,9 +2085,6 @@ impl FemApp {
                 ui.add_space(DOCK_H + DOCK_MARGEN + 26.0);
             });
 
-        if pulso_local {
-            self.movil.pulso_hecho = true;
-        }
         if let Some(i) = hoja_local {
             self.movil.hoja = Some(i);
         }

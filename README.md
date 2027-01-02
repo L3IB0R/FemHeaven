@@ -15,7 +15,7 @@ y un feed hecho a tu gusto. Hecho en Rust + egui.
 
 - **Linux (v0.9.5)** — clona el repo y ejecuta `./install.sh`, o baja el
   binario de la [última release](https://github.com/L3IB0R/FemHeaven/releases).
-- **Android (APK v0.13.0)** — descarga `FemHeaven.apk` de la
+- **Android (APK v0.13.1)** — descarga `FemHeaven.apk` de la
   [última release](https://github.com/L3IB0R/FemHeaven/releases) y ábrelo
   en el móvil (arm64, Android 10+). Activa «instalar apps desconocidas» si
   te lo pide el sistema.
@@ -397,6 +397,13 @@ FH_DEBUG=1 ./target/release/femheaven   # con log de depuración
       escritorio no cambia la interfaz (la ficha E-Hentai mantiene su
       tarjeta centrada)
 - [x] M48 — v0.12.0: **pulido de fluidez y avisos en Android**.
+- [x] M52 — v0.13.1: **arreglos de la ficha E-Hentai y buscador (Android)**.
+  La hoja de vista previa de E-Hentai ahora mide su alto desde el primer
+  fotograma (asa + desplazamiento + pie), así que el botón «Abrir galería»
+  queda visible y pulsable de una vez, sin tener que tocar la ficha antes.
+  El buscador incorpora una «×» a la derecha para vaciar lo escrito con un
+  toque. Se quitó el menú de toque largo sobre las tarjetas de galería:
+  las opciones siguen en el botón «···» y tocar la tarjeta abre directo.
 - [x] M51 — v0.13.0: **cabecera ligera en Home y Buscar (Android)**.
   En lugar de mostrar todos los chips de orígenes y todo el historial, la
   cabecera tiene un botón de **Origen** (muestra la fuente actual y abre
