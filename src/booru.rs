@@ -923,11 +923,7 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
             };
             let tags = {
                 let t = str_of(it, "tag_string");
-                if t.is_empty() {
-                    str_of(it, "tags")
-                } else {
-                    t
-                }
+                if t.is_empty() { str_of(it, "tags") } else { t }
             };
             let media = if !file.is_empty() {
                 file.as_str()
@@ -993,11 +989,7 @@ fn parse(source: Source, it: &Value) -> Option<Post> {
                     jpg
                 } else {
                     let webp = str_of(sample, "webp");
-                    if webp.is_empty() {
-                        full.clone()
-                    } else {
-                        webp
-                    }
+                    if webp.is_empty() { full.clone() } else { webp }
                 }
             };
             let meta = files.get("meta")?;

@@ -1394,25 +1394,27 @@ impl FemApp {
         // por detrás del dock flotante, como en las capturas.
         let full = ui.max_rect();
         let safe = self.movil.safe_top;
-        let hdr_h = match self.movil.sec {
-            Sec::Buscar => 164.0 + safe,
-            Sec::Feed => 108.0 + safe,
-            _ => safe + 8.0,
-        };
-        let cab = Rect::from_min_max(full.left_top(), Pos2::new(full.right(), full.top() + hdr_h));
-        let contenido = Rect::from_min_max(
-            Pos2::new(full.left() + 12.0, cab.bottom() + 8.0),
-            Pos2::new(full.right() - 12.0, full.bottom()),
-        );
-
         ui.painter().rect_filled(full, 0.0, self.bg);
 
+        // La cabecera (buscador + chips de origen envueltos) tiene una
+        // altura variable según el ancho de pantalla: se mide primero y el
+        // contenido empieza siempre justo debajo, sin solaparse.
+        let mut cab_h = safe + 8.0;
         if matches!(self.movil.sec, Sec::Feed | Sec::Buscar) {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(cab), |ui| {
-                let con_busqueda = self.movil.sec == Sec::Buscar;
+            let con_busqueda = self.movil.sec == Sec::Buscar;
+            let mut medido = safe + 8.0;
+            let cab_max =
+                Rect::from_min_max(full.left_top(), Pos2::new(full.right(), full.bottom()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cab_max), |ui| {
                 self.movil_cabecera_busqueda(ui, con_busqueda);
+                medido = ui.min_rect().height();
             });
+            cab_h = medido.max(safe + 8.0);
         }
+        let contenido = Rect::from_min_max(
+            Pos2::new(full.left() + 12.0, full.top() + cab_h + 8.0),
+            Pos2::new(full.right() - 12.0, full.bottom()),
+        );
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(contenido),
             |ui| match self.movil.sec {
